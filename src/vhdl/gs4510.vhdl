@@ -1291,6 +1291,12 @@ architecture Behavioural of gs4510 is
   signal zpc_word : std_logic := '0';                   -- the instruction is INW or DEW
   signal zpc_wdec : std_logic := '0';                   -- ... DEW
   signal zpc_whit : std_logic;
+  -- stage 5: a zero-page RMW that hits runs like a store
+  signal zpc_fastrmw : std_logic;                       -- Cycle2 reads the next opcode (see below)
+  signal zpc_pre : std_logic := '0';                    -- ... it did (for MicrocodeInterpret)
+  signal zpc_rmwhit : std_logic;                        -- MicrocodeInterpret writes the RMW result, then decodes
+  signal zpc_rmw_result : unsigned(7 downto 0);
+  signal zpc_wfast : std_logic := '0';                  -- INW/DEW: WordOpWriteHigh then decodes
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
 
@@ -1710,6 +1716,30 @@ begin
   zpc_hit <= zpc_try and zpc_rvalid;
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
   zpc_whit <= (zpc_try and zpc_rvalid and zpc_rvalid2 and zpc_word) when zpc_addr /= x"FF" else '0';
+  -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
+  -- not the page of the next opcode: Cycle2 reads that opcode instead of idling. From
+  -- registers only (Cycle2's memory access depends on it).
+  zpc_fastrmw <= '1' when cpuspeed_internal = x"40" and next_is_axyz32_instruction = '0'
+                 and (reg_addressingmode = M_nn or reg_addressingmode = M_nnX)
+                 and reg_b /= reg_pc(15 downto 8)
+                 and (reg_instruction = I_ASL or reg_instruction = I_LSR or reg_instruction = I_ROL
+                      or reg_instruction = I_ROR or reg_instruction = I_ASR or reg_instruction = I_INC
+                      or reg_instruction = I_DEC or reg_instruction = I_TSB or reg_instruction = I_TRB
+                      or reg_instruction = I_RMB or reg_instruction = I_SMB
+                      or reg_instruction = I_INW or reg_instruction = I_DEW) else '0';
+  zpc_rmwhit <= (zpc_try and zpc_rvalid and zpc_pre and not zpc_word) when reg_addr /= x"D019" else '0';
+  -- the byte MicrocodeInterpret computes into reg_t for these
+  zpc_rmw_result <= zpc_rdata(6 downto 0) & '0' when reg_instruction = I_ASL else
+                    '0' & zpc_rdata(7 downto 1) when reg_instruction = I_LSR else
+                    zpc_rdata(6 downto 0) & flag_c when reg_instruction = I_ROL else
+                    flag_c & zpc_rdata(7 downto 1) when reg_instruction = I_ROR else
+                    zpc_rdata(7) & zpc_rdata(7 downto 1) when reg_instruction = I_ASR else
+                    zpc_rdata + 1 when reg_instruction = I_INC else
+                    zpc_rdata - 1 when reg_instruction = I_DEC else
+                    reg_a or zpc_rdata when reg_instruction = I_TSB else
+                    (reg_a xor x"FF") and zpc_rdata when reg_instruction = I_TRB else
+                    zpc_rdata and rmb_mask when reg_instruction = I_RMB else
+                    zpc_rdata or smb_mask;
 
   zpcache: process (clock)
     variable wa : integer range 0 to 255;
@@ -4119,6 +4149,7 @@ begin
     variable memory_access_wdata : unsigned(7 downto 0) := x"FF";
 
     variable pc_inc : std_logic := '0';
+    variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
     variable pc_dec : std_logic := '0';
     variable dec_sp : std_logic := '0';
     variable stack_pop : std_logic := '0';
@@ -7440,6 +7471,7 @@ begin
               else
                 zpc_wdec <= '0';
               end if;
+              zpc_pre <= zpc_fastrmw;
 
                                         -- Request ZP/stack cache read
                                         -- Cache lines are 4 bytes wide
@@ -8684,8 +8716,10 @@ begin
                 reg_t_high <= temp_addr(15 downto 8);
                 reg_addr <= reg_addr + 1;
                 state <= WordOpWriteHigh;
+                zpc_wfast <= zpc_pre;
               else
               if zpc_try = '1' then
+                zpc_held := memory_read_value;    -- the next opcode, if Cycle2 read it
                 memory_read_value := zpc_rdata;   -- zero-page cache hit
                 zpc_try <= '0';
               end if;
@@ -8940,6 +8974,19 @@ begin
                 report "monitor_instruction_strobe assert (MicrocodeInterpret -- no special)";
                 monitor_instruction_strobe <= '1';
               end if;
+              if zpc_rmwhit = '1' then
+                -- (fastcpu) an RMW from the cache, run like a store: the memory access process
+                -- writes the result now, and the next opcode (read in Cycle2) is decoded next
+                if fast_fetch_state = InstructionDecode then
+                  pc_inc := '1';
+                else
+                  pc_inc := '0';
+                end if;
+                report "monitor_instruction_strobe assert (zero-page cache RMW)";
+                monitor_instruction_strobe <= '1';
+                state <= fast_fetch_state;
+                memory_read_value := zpc_held;
+              end if;
               end if;
             when WordOpReadHigh =>
               state <= WordOpWriteLow;
@@ -9011,6 +9058,14 @@ begin
               report "monitor_instruction_strobe assert (WordOpWriteHigh)";
               monitor_instruction_strobe <= '1';
               state <= normal_fetch_state;
+              if zpc_wfast = '1' then
+                -- (fastcpu) INW/DEW from the cache: the next opcode was read in Cycle2
+                zpc_wfast <= '0';
+                if fast_fetch_state = InstructionDecode then
+                  pc_inc := '1';
+                end if;
+                state <= fast_fetch_state;
+              end if;
             when Pop =>
               report "Pop" severity note;
               if reg_microcode.mcStackA='1' then reg_a <= memory_read_value; end if;
@@ -9370,7 +9425,7 @@ begin
            read_source,fastio_addr_next,
            pending_dma_address,dmagic_job_mapped_list,dat_bitplane_bank,
            ocean_cart_mode,ocean_cart_lo_bank,ocean_cart_hi_bank,
-           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata
+           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata,zpc_fastrmw,zpc_rmwhit,zpc_rmw_result
            )
     variable is_pending_dma_access_lower : std_logic := '1';
     variable memory_access_address : unsigned(27 downto 0) := x"FFFFFFF";
@@ -9982,14 +10037,16 @@ begin
           -- state).
           case reg_addressingmode is
             when M_nn =>
-              if is_load='1' or is_rmw='1' then
+              if (is_load='1' or is_rmw='1') and zpc_fastrmw = '0' then
                 -- Wait state while waiting for address to become available
+                -- (fastcpu: not for an RMW that may run like a store, which reads the next opcode)
                 memory_access_read := '0';
                 memory_access_write := '0';
               end if;
             when M_nnX =>
-              if is_load='1' or is_rmw='1' then
+              if (is_load='1' or is_rmw='1') and zpc_fastrmw = '0' then
                 -- Wait state while waiting for address to become available
+                -- (fastcpu: not for an RMW that may run like a store, which reads the next opcode)
                 memory_access_read := '0';
                 memory_access_write := '0';
               end if;
@@ -10345,6 +10402,13 @@ begin
             else
               memory_access_wdata := zpc_rdata + 1;
             end if;
+          elsif zpc_rmwhit = '1' then
+            -- (fastcpu) RMW from the cache: write the result
+            memory_access_read := '0';
+            memory_access_write := '1';
+            memory_access_address := x"000"&reg_addr;
+            memory_access_resolve_address := '1';
+            memory_access_wdata := zpc_rmw_result;
           else
 
           report "BACKGROUNDDMA: in MicrocodeInterpret";
