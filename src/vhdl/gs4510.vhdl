@@ -1306,6 +1306,10 @@ architecture Behavioural of gs4510 is
   signal zpc_wfast : std_logic := '0';                  -- INW/DEW: WordOpWriteHigh then decodes
   -- stage 8: the lookup's part of zpc_whit / zpc_rmwhit, registered in Cycle2
   signal zpc_wok : std_logic := '0';
+  -- stage 10: the chip RAM write port as the cache snoops it, a cycle late
+  signal zpc_sw : std_logic := '0';
+  signal zpc_sa : integer range 0 to 1048575 := 0;
+  signal zpc_sd : unsigned(7 downto 0) := x"00";
   signal zpc_rmwok : std_logic := '0';
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
@@ -1790,15 +1794,19 @@ begin
           zpc_rmwok <= '0';
         end if;
       end if;
-      wa := shadow_address_next mod 256;
+      -- (stage 10) the write port registered here, the cache updated from it a cycle later
+      zpc_sw <= shadow_write_next;
+      zpc_sa <= shadow_address_next;
+      zpc_sd <= memory_access_wdata_next;
+      wa := zpc_sa mod 256;
       -- emptied on the first cycle of every ZP-cache flush (the old cache's
       -- flush then runs on for 1024 cycles; this one needs only the one)
       if (cache_flushing = '1' and cache_flush_counter = 0) or zpc_ok_comb = '0' or zpc_page_comb /= zpc_page
         or cpuspeed_internal /= x"40" then
         zpc_valid <= (others => '0');
-      elsif shadow_write_next = '1' and (shadow_address_next / 256) = zpc_page then
-        zpc_ram(wa) <= memory_access_wdata_next;
-        zpc_ram2(wa) <= memory_access_wdata_next;
+      elsif zpc_sw = '1' and (zpc_sa / 256) = zpc_page then
+        zpc_ram(wa) <= zpc_sd;
+        zpc_ram2(wa) <= zpc_sd;
         if zpc_page /= 0 or wa > 1 then
           zpc_valid(wa) <= '1';
         end if;
