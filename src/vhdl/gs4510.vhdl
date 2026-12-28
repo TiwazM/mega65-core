@@ -1731,7 +1731,8 @@ begin
                 and (reg_instruction = I_LDA or reg_instruction = I_LDX or reg_instruction = I_LDY
                      or reg_instruction = I_LDZ or reg_instruction = I_AND or reg_instruction = I_ORA
                      or reg_instruction = I_EOR or reg_instruction = I_CMP or reg_instruction = I_CPX
-                     or reg_instruction = I_CPY or reg_instruction = I_CPZ or reg_instruction = I_BIT) else '0';
+                     or reg_instruction = I_CPY or reg_instruction = I_CPZ or reg_instruction = I_BIT
+                     or ((reg_instruction = I_ADC or reg_instruction = I_SBC) and flag_d = '0')) else '0';
   zpc_now_data <= zpc_ram(to_integer(zpc_raddr));
   zpc_now_valid <= zpc_valid(to_integer(zpc_raddr));
   zpc_now_data2 <= zpc_ram2(to_integer(zpc_raddr + 1));
@@ -4187,6 +4188,7 @@ begin
 
     variable pc_inc : std_logic := '0';
     variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
+    variable zpc_add9 : unsigned(8 downto 0) := (others => '0');   -- (fastcpu) binary ADC/SBC in Cycle2
     variable pc_dec : std_logic := '0';
     variable dec_sp : std_logic := '0';
     variable stack_pop : std_logic := '0';
@@ -7586,6 +7588,20 @@ begin
                           when I_CPX => alu_op_cmp(reg_x, zpc_now_data);
                           when I_CPY => alu_op_cmp(reg_y, zpc_now_data);
                           when I_CPZ => alu_op_cmp(reg_z, zpc_now_data);
+                          when I_ADC =>       -- (stage 9) binary only: zpc_fastld needs D clear
+                            zpc_add9 := ("0" & reg_a) + ("0" & zpc_now_data) + ("00000000" & flag_c);
+                            reg_a <= zpc_add9(7 downto 0);
+                            flag_c <= zpc_add9(8);
+                            flag_n <= zpc_add9(7);
+                            if zpc_add9(7 downto 0) = x"00" then flag_z <= '1'; else flag_z <= '0'; end if;
+                            flag_v <= (not (reg_a(7) xor zpc_now_data(7))) and (reg_a(7) xor zpc_add9(7));
+                          when I_SBC =>
+                            zpc_add9 := ("0" & reg_a) - ("0" & zpc_now_data) - "000000001" + ("00000000" & flag_c);
+                            reg_a <= zpc_add9(7 downto 0);
+                            flag_c <= not zpc_add9(8);
+                            flag_n <= zpc_add9(7);
+                            if zpc_add9(7 downto 0) = x"00" then flag_z <= '1'; else flag_z <= '0'; end if;
+                            flag_v <= (reg_a(7) xor zpc_add9(7)) and (reg_a(7) xor zpc_now_data(7));
                           when others =>      -- I_BIT
                             set_nz(reg_a and zpc_now_data);
                             flag_n <= zpc_now_data(7);
@@ -7696,6 +7712,20 @@ begin
                           when I_CPX => alu_op_cmp(reg_x, zpc_now_data);
                           when I_CPY => alu_op_cmp(reg_y, zpc_now_data);
                           when I_CPZ => alu_op_cmp(reg_z, zpc_now_data);
+                          when I_ADC =>       -- (stage 9) binary only: zpc_fastld needs D clear
+                            zpc_add9 := ("0" & reg_a) + ("0" & zpc_now_data) + ("00000000" & flag_c);
+                            reg_a <= zpc_add9(7 downto 0);
+                            flag_c <= zpc_add9(8);
+                            flag_n <= zpc_add9(7);
+                            if zpc_add9(7 downto 0) = x"00" then flag_z <= '1'; else flag_z <= '0'; end if;
+                            flag_v <= (not (reg_a(7) xor zpc_now_data(7))) and (reg_a(7) xor zpc_add9(7));
+                          when I_SBC =>
+                            zpc_add9 := ("0" & reg_a) - ("0" & zpc_now_data) - "000000001" + ("00000000" & flag_c);
+                            reg_a <= zpc_add9(7 downto 0);
+                            flag_c <= not zpc_add9(8);
+                            flag_n <= zpc_add9(7);
+                            if zpc_add9(7 downto 0) = x"00" then flag_z <= '1'; else flag_z <= '0'; end if;
+                            flag_v <= (reg_a(7) xor zpc_add9(7)) and (reg_a(7) xor zpc_now_data(7));
                           when others =>      -- I_BIT
                             set_nz(reg_a and zpc_now_data);
                             flag_n <= zpc_now_data(7);
@@ -7746,6 +7776,20 @@ begin
                           when I_CPX => alu_op_cmp(reg_x, zpc_now_data);
                           when I_CPY => alu_op_cmp(reg_y, zpc_now_data);
                           when I_CPZ => alu_op_cmp(reg_z, zpc_now_data);
+                          when I_ADC =>       -- (stage 9) binary only: zpc_fastld needs D clear
+                            zpc_add9 := ("0" & reg_a) + ("0" & zpc_now_data) + ("00000000" & flag_c);
+                            reg_a <= zpc_add9(7 downto 0);
+                            flag_c <= zpc_add9(8);
+                            flag_n <= zpc_add9(7);
+                            if zpc_add9(7 downto 0) = x"00" then flag_z <= '1'; else flag_z <= '0'; end if;
+                            flag_v <= (not (reg_a(7) xor zpc_now_data(7))) and (reg_a(7) xor zpc_add9(7));
+                          when I_SBC =>
+                            zpc_add9 := ("0" & reg_a) - ("0" & zpc_now_data) - "000000001" + ("00000000" & flag_c);
+                            reg_a <= zpc_add9(7 downto 0);
+                            flag_c <= not zpc_add9(8);
+                            flag_n <= zpc_add9(7);
+                            if zpc_add9(7 downto 0) = x"00" then flag_z <= '1'; else flag_z <= '0'; end if;
+                            flag_v <= (reg_a(7) xor zpc_add9(7)) and (reg_a(7) xor zpc_now_data(7));
                           when others =>      -- I_BIT
                             set_nz(reg_a and zpc_now_data);
                             flag_n <= zpc_now_data(7);
