@@ -7763,6 +7763,30 @@ begin
                       end if;
                     else
                       state <= LoadTarget;
+                      if next_is_axyz32_instruction = '1' and cpuspeed_internal = x"40"
+                        and temp_addr(7 downto 0) <= x"FC" and temp_addr(15 downto 1) /= "000000000000000"
+                        and zpc_now_valid = '1' and zpc_now_valid2 = '1'
+                        and zpc_now_valid3 = '1' and zpc_now_valid4 = '1'
+                        and (reg_instruction = I_BIT
+                             or reg_instruction = I_LDA
+                             or reg_instruction = I_CMP
+                             or reg_instruction = I_ADC
+                             or reg_instruction = I_SBC
+                             or reg_instruction = I_ORA
+                             or reg_instruction = I_EOR
+                             or reg_instruction = I_AND
+                             or reg_instruction = I_INC
+                             or reg_instruction = I_DEC
+                             or reg_instruction = I_ROL
+                             or reg_instruction = I_ROR
+                             or reg_instruction = I_ASL
+                             or reg_instruction = I_ASR
+                             or reg_instruction = I_LSR) then
+                        -- (stage 17) a Q operation with its four bytes in the zero-page cache:
+                        -- reg_val32 as LoadTarget32 would leave it, and on to Execute32
+                        reg_val32 <= zpc_now_data4 & zpc_now_data3 & zpc_now_data2 & zpc_now_data;
+                        state <= Execute32;
+                      end if;
                     end if;
                   else
                                         -- (reading next instruction argument byte as default action)
@@ -7950,6 +7974,30 @@ begin
                       end if;
                     else
                       state <= LoadTarget;
+                      if next_is_axyz32_instruction = '1' and cpuspeed_internal = x"40"
+                        and temp_addr(7 downto 0) <= x"FC" and temp_addr(15 downto 1) /= "000000000000000"
+                        and zpc_now_valid = '1' and zpc_now_valid2 = '1'
+                        and zpc_now_valid3 = '1' and zpc_now_valid4 = '1'
+                        and (reg_instruction = I_BIT
+                             or reg_instruction = I_LDA
+                             or reg_instruction = I_CMP
+                             or reg_instruction = I_ADC
+                             or reg_instruction = I_SBC
+                             or reg_instruction = I_ORA
+                             or reg_instruction = I_EOR
+                             or reg_instruction = I_AND
+                             or reg_instruction = I_INC
+                             or reg_instruction = I_DEC
+                             or reg_instruction = I_ROL
+                             or reg_instruction = I_ROR
+                             or reg_instruction = I_ASL
+                             or reg_instruction = I_ASR
+                             or reg_instruction = I_LSR) then
+                        -- (stage 17) a Q operation with its four bytes in the zero-page cache:
+                        -- reg_val32 as LoadTarget32 would leave it, and on to Execute32
+                        reg_val32 <= zpc_now_data4 & zpc_now_data3 & zpc_now_data2 & zpc_now_data;
+                        state <= Execute32;
+                      end if;
                     end if;
                   else
                                         -- (reading next instruction argument byte as default action)
@@ -8014,6 +8062,30 @@ begin
                       end if;
                     else
                       state <= LoadTarget;
+                      if next_is_axyz32_instruction = '1' and cpuspeed_internal = x"40"
+                        and temp_addr(7 downto 0) <= x"FC" and temp_addr(15 downto 1) /= "000000000000000"
+                        and zpc_now_valid = '1' and zpc_now_valid2 = '1'
+                        and zpc_now_valid3 = '1' and zpc_now_valid4 = '1'
+                        and (reg_instruction = I_BIT
+                             or reg_instruction = I_LDA
+                             or reg_instruction = I_CMP
+                             or reg_instruction = I_ADC
+                             or reg_instruction = I_SBC
+                             or reg_instruction = I_ORA
+                             or reg_instruction = I_EOR
+                             or reg_instruction = I_AND
+                             or reg_instruction = I_INC
+                             or reg_instruction = I_DEC
+                             or reg_instruction = I_ROL
+                             or reg_instruction = I_ROR
+                             or reg_instruction = I_ASL
+                             or reg_instruction = I_ASR
+                             or reg_instruction = I_LSR) then
+                        -- (stage 17) a Q operation with its four bytes in the zero-page cache:
+                        -- reg_val32 as LoadTarget32 would leave it, and on to Execute32
+                        reg_val32 <= zpc_now_data4 & zpc_now_data3 & zpc_now_data2 & zpc_now_data;
+                        state <= Execute32;
+                      end if;
                     end if;
                   else
                                         -- (reading next instruction argument byte as default action)
