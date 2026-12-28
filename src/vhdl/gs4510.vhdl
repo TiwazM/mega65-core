@@ -1324,6 +1324,20 @@ architecture Behavioural of gs4510 is
   signal spc_popfast : std_logic;                       -- Pop: a pull that reads the next opcode
   -- stage 14: an absolute read-modify-write whose WriteCommit decodes next
   signal abs_rmwfast : std_logic;
+  -- stage 15: the branch target table (bt), taken 8-bit branches by their offset byte's address
+  signal bt_tag : zpc_ram_t := (others => x"00");       -- that address's high byte
+  signal bt_off : zpc_ram_t := (others => x"00");       -- the offset byte
+  signal bt_valid : std_logic_vector(255 downto 0) := (others => '0');
+  signal bt_rtag : unsigned(7 downto 0);
+  signal bt_roff : unsigned(7 downto 0);
+  signal bt_knext : unsigned(15 downto 0);              -- InstructionDecode: the byte after the offset
+  signal bt_target : unsigned(15 downto 0);             -- ... and the target the table has for it
+  signal bt_hit : std_logic;
+  signal bt_pred : std_logic := '0';                    -- Cycle2: PC is the table's target
+  signal bt_poff : unsigned(7 downto 0) := x"00";       -- ... and the offset it was formed with
+  signal bt_k : unsigned(15 downto 0) := x"0000";       -- the offset byte's address
+  signal bt_we : std_logic := '0';                      -- the table records bt_k / bt_wd
+  signal bt_wd : unsigned(7 downto 0) := x"00";
   signal zpc_rmwok : std_logic := '0';
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
@@ -1790,6 +1804,17 @@ begin
                       or reg_instruction = I_TSB or reg_instruction = I_TRB)
                  and reg_addr(15 downto 12) /= x"D" and reg_addr(15 downto 1) /= "000000000000000"
                  and reg_addr /= reg_pc else '0';
+  -- (stage 15) from registers only: in InstructionDecode reg_pc is the offset byte's address.
+  -- A target is used only in the 4K block of the byte after the branch (which the old path's
+  -- Cycle2 reads anyway) and not in $Dxxx, so that a wrong guess never reads anything else
+  bt_rtag <= bt_tag(to_integer(reg_pc(7 downto 0)));
+  bt_roff <= bt_off(to_integer(reg_pc(7 downto 0)));
+  bt_knext <= reg_pc + 1;
+  bt_target <= reg_pc + 1 + to_integer(bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff);
+  bt_hit <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+            and bt_valid(to_integer(reg_pc(7 downto 0))) = '1' and bt_rtag = reg_pc(15 downto 8)
+            and bt_target(15 downto 12) = bt_knext(15 downto 12) and bt_target(15 downto 12) /= x"D"
+            else '0';
   spc_popfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
                  and (reg_instruction = I_PLA or reg_instruction = I_PLX or reg_instruction = I_PLY
                       or reg_instruction = I_PLZ) else '0';
@@ -1865,6 +1890,14 @@ begin
         spc_ram(wa) <= zpc_sd;
         spc_ram2(wa) <= zpc_sd;
         spc_valid(wa) <= '1';
+      end if;
+      -- (stage 15) the branch target table: what a taken branch's Cycle2 recorded
+      if cpuspeed_internal /= x"40" then
+        bt_valid <= (others => '0');
+      elsif bt_we = '1' then
+        bt_tag(to_integer(bt_k(7 downto 0))) <= bt_k(15 downto 8);
+        bt_off(to_integer(bt_k(7 downto 0))) <= bt_wd;
+        bt_valid(to_integer(bt_k(7 downto 0))) <= '1';
       end if;
     end if;
   end process;
@@ -7079,6 +7112,10 @@ begin
                 pc_inc := '1';
               end if;
             when InstructionDecode =>
+              -- (stage 15) no guess unless this is a branch the table has; the last record is done
+              bt_pred <= '0';
+              bt_we <= '0';
+              bt_k <= reg_pc;
 
               -- Show previous instruction
               disassemble_last_instruction;
@@ -7314,6 +7351,26 @@ begin
                     report "monitor_instruction_strobe assert (4510 single cycle instruction)";
                   end if;
                   monitor_instruction_strobe <= '1';
+                end if;
+
+                -- (stage 15) a taken 8-bit branch (Cycle3's conditions, BSR aside) that the branch
+                -- target table has: PC to its target now, so that Cycle2's read is the target's
+                -- opcode. Cycle2 checks the offset byte against the recorded one (bt_poff)
+                if bt_hit = '1' and qreg_operation = '0'
+                  and mode_lut(to_integer(emu6502&memory_read_value)) = M_rr
+                  and (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BRA
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BEQ and flag_z = '1')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BNE and flag_z = '0')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BCS and flag_c = '1')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BCC and flag_c = '0')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BVS and flag_v = '1')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BVC and flag_v = '0')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BMI and flag_n = '1')
+                       or (instruction_lut(to_integer(emu6502&memory_read_value)) = I_BPL and flag_n = '0')) then
+                  bt_pred <= '1';
+                  bt_poff <= bt_roff;
+                  pc_inc := '0';
+                  reg_pc <= bt_target;
                 end if;
 
                 monitor_instruction <= to_unsigned(instruction'pos(instruction_lut(to_integer(emu6502&memory_read_value))),8);
@@ -7702,7 +7759,31 @@ begin
                                         -- the next instruction: this makes non-taken branches need only
                                         -- 2 cycles, like on real 6502.  If a branch is taken, then it
                                         -- takes one extra cycle (see Cycle3)
-                  if (reg_instruction=I_BEQ and flag_z='0') or
+                  if bt_pred = '1' then
+                    -- (stage 15) PC is the branch target table's target and the memory access
+                    -- process reads it now. With the recorded offset byte, and nothing that
+                    -- InstructionFetch would take (an interrupt or NMI, a hypervisor trap: its own
+                    -- test), decode that read next, as for a branch not taken: 2 cycles. Otherwise
+                    -- PC from this offset and InstructionFetch, as below: 3 cycles
+                    temp_addr := bt_k + 1 + to_integer(memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value);
+                    bt_pred <= '0';
+                    bt_we <= '1';
+                    bt_wd <= memory_read_value;
+                    monitor_instruction_strobe <= '1';
+                    if memory_read_value = bt_poff
+                      and not ((hypervisor_mode='0') and ((irq_pending='1' and flag_i='0') or nmi_pending='1')
+                               and (monitor_irq_inhibit='0'))
+                      and not (hyper_trap_pending = '1' and hypervisor_mode='0') then
+                      report "monitor_instruction_strobe assert (8-bit branch taken, branch target table)";
+                      state <= fast_fetch_state;
+                      if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
+                    else
+                      report "monitor_instruction_strobe assert (8-bit branch taken, table missed)";
+                      pc_inc := '0';
+                      reg_pc <= temp_addr;
+                      state <= normal_fetch_state;
+                    end if;
+                  elsif (reg_instruction=I_BEQ and flag_z='0') or
                     (reg_instruction=I_BNE and flag_z='1') or
                     (reg_instruction=I_BCS and flag_c='0') or
                     (reg_instruction=I_BCC and flag_c='1') or
@@ -7726,6 +7807,9 @@ begin
                     report "monitor_instruction_strobe assert (8-bit branch taken, fastcpu)";
                     monitor_instruction_strobe <= '1';
                     state <= normal_fetch_state;
+                    -- (stage 15) record it in the branch target table
+                    bt_we <= '1';
+                    bt_wd <= memory_read_value;
                   end if;
                 when M_InnY | M_InnZ =>
                   -- zero-page cache: look the pointer up (the byte and the one after it). Not
