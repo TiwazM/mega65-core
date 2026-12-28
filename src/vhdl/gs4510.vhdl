@@ -4234,6 +4234,7 @@ begin
     variable pc_inc : std_logic := '0';
     variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
     variable zpc_add9 : unsigned(8 downto 0) := (others => '0');   -- (fastcpu) binary ADC/SBC in Cycle2
+    variable q32_v33 : unsigned(32 downto 0) := (others => '0');   -- (stage 13) Execute32's result, now
     variable pc_dec : std_logic := '0';
     variable dec_sp : std_logic := '0';
     variable stack_pop : std_logic := '0';
@@ -8851,6 +8852,116 @@ begin
                   monitor_instruction_strobe <= '1';
                   state <= normal_fetch_state;
               end case;
+              if cpuspeed_internal = x"40" then
+                -- (stage 13) Commit32's work now, on the value Execute32 computes (the same
+                -- expressions, into a variable): flags, registers or reg_val32, PC, next state
+                q32_v33 := reg_val33;     -- (bit 32 kept where a branch sets only 31..0, as before)
+                case reg_instruction is
+                  when I_LDA =>
+                    null;
+                  when I_CMP =>
+                    q32_v33 := reg_q33 - reg_val32;
+                  when I_SBC =>
+                    q32_v33 := reg_q33 - reg_val32 - 1 + to_integer(unsigned'("" & flag_c));
+                  when I_ADC =>
+                    q32_v33 := reg_q33 + reg_val32 + to_integer(unsigned'("" & flag_c));
+                  when I_ORA =>
+                    q32_v33(31 downto 0) := reg_q33(31 downto 0) or reg_val32;
+                  when I_EOR =>
+                    q32_v33(31 downto 0) := reg_q33(31 downto 0) xor reg_val32;
+                  when I_BIT =>
+                    q32_v33(31 downto 0) := reg_q33(31 downto 0) and reg_val32;
+                  when I_AND =>
+                    q32_v33(31 downto 0) := reg_q33(31 downto 0) and reg_val32;
+                  when I_INC =>
+                    q32_v33(31 downto 0) := reg_val32(31 downto 0) + 1;
+                  when I_DEC =>
+                    q32_v33(31 downto 0) := reg_val32(31 downto 0) - 1;
+                  when I_ASL =>
+                    q32_v33(31 downto 1) := reg_val32(30 downto 0);
+                    q32_v33(0) := '0';
+                  when I_ASR =>
+                    q32_v33(30 downto 0) := reg_val32(31 downto 1);
+                    q32_v33(31) := reg_val32(31);
+                  when I_ROL =>
+                    q32_v33(31 downto 1) := reg_val32(30 downto 0);
+                    q32_v33(0) := flag_c;
+                  when I_LSR =>
+                    q32_v33(31) := '0';
+                    q32_v33(30 downto 0) := reg_val32(31 downto 1);
+                  when I_ROR =>
+                    q32_v33(31) := flag_c;
+                    q32_v33(30 downto 0) := reg_val32(31 downto 1);
+                  when others =>
+                    null;
+                end case;
+                case reg_instruction is
+                  when I_CMP | I_SBC | I_ADC | I_ORA | I_EOR | I_BIT | I_AND | I_INC | I_DEC | I_ASL | I_ASR | I_ROL | I_LSR | I_ROR =>
+                    reg_val33 <= q32_v33;
+                    if is_rmw = '0' then
+                      -- Go to next instruction by default
+                      if fast_fetch_state = InstructionDecode then
+                        pc_inc := reg_microcode.mcIncPC;
+                      else
+                        report "not setting pc_inc, because fast_fetch_state /= InstructionDecode";
+                        pc_inc := '0';
+                      end if;
+                      pc_dec := reg_microcode.mcDecPC;
+                      report "monitor_instruction_strobe assert (Commit32 non-RMW)";
+                      monitor_instruction_strobe <= '1';
+                      if reg_microcode.mcInstructionFetch='1' then
+                        report "Fast dispatch for next instruction by order of microcode";
+                        state <= fast_fetch_state;
+                      else
+                        state <= normal_fetch_state;
+                      end if;
+                    end if;
+                    case reg_instruction is
+                      when I_ADC =>
+                        flag_c <= q32_v33(32);
+                        flag_v <= (reg_q33(31) xor q32_v33(31)) and (not (reg_q33(31) xor reg_val32(31))); -- q32_v33 <= reg_q33 + reg_val32;
+                      when I_SBC =>
+                        flag_c <= not q32_v33(32);
+                        flag_v <= (reg_q33(31) xor q32_v33(31)) and (reg_q33(31) xor reg_val32(31)); -- q32_v33 <= reg_q33 - reg_val32
+                      when I_CMP => flag_c <= not q32_v33(32); -- no overflow for cmpq!
+                      when I_BIT =>
+                        flag_v <= reg_val32(30);
+                        flag_n <= reg_val32(31);
+                      when I_LSR | I_ASR | I_ROR =>
+                        flag_c <= reg_val32(0);
+                      when I_ASL | I_ROL =>
+                        flag_c <= reg_val32(31);
+                      when others =>
+                        null;
+                    end case;
+                    -- Do we need to write back to registers or not?
+                    -- Also need to select if we need to exit via StoreTarget32 if
+                    -- the target is memory
+                    case reg_instruction is
+                      when I_ADC | I_SBC | I_EOR | I_AND | I_ORA =>
+                        reg_a <= q32_v33(7 downto 0);
+                        reg_x <= q32_v33(15 downto 8);
+                        reg_y <= q32_v33(23 downto 16);
+                        reg_z <= q32_v33(31 downto 24);
+                      when I_INC | I_DEC | I_LSR | I_ASL | I_ASR | I_ROL | I_ROR =>
+                        reg_val32 <= q32_v33(31 downto 0);
+                        pc_inc := '0';
+                        state <= StoreTarget32;
+                      when others =>
+                        null;
+                    end case;
+                    if q32_v33(31 downto 0) = to_unsigned(0,32) then
+                      flag_z <= '1';
+                    else
+                      flag_z <= '0';
+                    end if;
+                    if reg_instruction /= I_BIT then
+                      flag_n <= q32_v33(31);
+                    end if;
+                  when others =>
+                    null;
+                end case;
+              end if;
             when Commit32 =>
               if is_rmw = '0' then
                 -- Go to next instruction by default
