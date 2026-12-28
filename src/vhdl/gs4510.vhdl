@@ -1282,6 +1282,9 @@ architecture Behavioural of gs4510 is
   signal zpc_ok_comb : std_logic := '0';               -- the base page reads chip RAM
   -- pointer fetch for ($nn),Y / ($nn),Z: a second copy of the RAM reads the byte after
   signal zpc_ram2 : zpc_ram_t := (others => x"00");
+  -- stage 16: two more copies, for bytes +2 and +3 of a 32-bit pointer
+  signal zpc_ram3 : zpc_ram_t := (others => x"00");
+  signal zpc_ram4 : zpc_ram_t := (others => x"00");
   signal zpc_rdata2 : unsigned(7 downto 0) := x"00";
   signal zpc_rvalid2 : std_logic := '0';
   signal zpc_ptry : std_logic := '0';                   -- Cycle3 follows a pointer lookup
@@ -1303,6 +1306,10 @@ architecture Behavioural of gs4510 is
   -- stage 7: the pointer's high byte (the byte after), read by the operand now
   signal zpc_now_data2 : unsigned(7 downto 0);
   signal zpc_now_valid2 : std_logic;
+  signal zpc_now_data3 : unsigned(7 downto 0);          -- (stage 16) the operand +2, +3
+  signal zpc_now_valid3 : std_logic;
+  signal zpc_now_data4 : unsigned(7 downto 0);
+  signal zpc_now_valid4 : std_logic;
   signal zpc_wfast : std_logic := '0';                  -- INW/DEW: WordOpWriteHigh then decodes
   -- stage 8: the lookup's part of zpc_whit / zpc_rmwhit, registered in Cycle2
   signal zpc_wok : std_logic := '0';
@@ -1769,6 +1776,10 @@ begin
   zpc_now_valid <= zpc_valid(to_integer(zpc_raddr));
   zpc_now_data2 <= zpc_ram2(to_integer(zpc_raddr + 1));
   zpc_now_valid2 <= zpc_valid(to_integer(zpc_raddr + 1));
+  zpc_now_data3 <= zpc_ram3(to_integer(zpc_raddr + 2));
+  zpc_now_valid3 <= zpc_valid(to_integer(zpc_raddr + 2));
+  zpc_now_data4 <= zpc_ram4(to_integer(zpc_raddr + 3));
+  zpc_now_valid4 <= zpc_valid(to_integer(zpc_raddr + 3));
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
   zpc_whit <= zpc_try and zpc_wok;
   -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
@@ -1870,12 +1881,16 @@ begin
       elsif zpc_sw = '1' and (zpc_sa / 256) = zpc_page then
         zpc_ram(wa) <= zpc_sd;
         zpc_ram2(wa) <= zpc_sd;
+        zpc_ram3(wa) <= zpc_sd;
+        zpc_ram4(wa) <= zpc_sd;
         if zpc_page /= 0 or wa > 1 then
           zpc_valid(wa) <= '1';
         end if;
       elsif zpc_fill_toggle /= zpc_fill_last then
         zpc_ram(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram2(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram3(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram4(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         if zpc_page /= 0 or zpc_fill_addr > 1 then
           zpc_valid(to_integer(zpc_fill_addr)) <= '1';
         end if;
@@ -4278,6 +4293,9 @@ begin
     variable pc_inc : std_logic := '0';
     variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
     variable zpc_add9 : unsigned(8 downto 0) := (others => '0');   -- (fastcpu) binary ADC/SBC in Cycle2
+    variable p32_lo : unsigned(16 downto 0) := (others => '0');     -- (stage 16) [$nn],Z: bytes 0-1 + Z
+    variable p32_b2 : unsigned(8 downto 0) := (others => '0');      -- ... byte 2 + carry
+    variable p32_b3 : unsigned(8 downto 0) := (others => '0');      -- ... byte 3 + carry
     variable q32_v33 : unsigned(32 downto 0) := (others => '0');   -- (stage 13) Execute32's result, now
     variable pc_dec : std_logic := '0';
     variable dec_sp : std_logic := '0';
@@ -7834,6 +7852,42 @@ begin
                       end if;
                     else
                       zpc_ptry <= '1';
+                    end if;
+                  elsif reg_addressingmode = M_InnZ and absolute32_addressing_enabled = '1'
+                    and cpuspeed_internal = x"40"
+                    and memory_read_value <= x"FC"
+                    and not (reg_b = x"00" and memory_read_value(7 downto 1) = "0000000")
+                    and zpc_now_valid = '1' and zpc_now_valid2 = '1'
+                    and zpc_now_valid3 = '1' and zpc_now_valid4 = '1' then
+                    -- (stage 16) [$nn],Z with all four pointer bytes in the cache: the address
+                    -- registers as InnZReadVectorLow ... Byte4 would leave them (Z added to the
+                    -- low 16 bits with the carry going up, or 0 for a Q operation other than
+                    -- LDQ), and on to where Byte4 goes
+                    zpc_ptry <= '0';
+                    if next_is_axyz32_instruction = '1' and reg_instruction /= I_LDA then
+                      p32_lo := to_unsigned(to_integer(zpc_now_data2 & zpc_now_data) + 0, 17);
+                    else
+                      p32_lo := to_unsigned(to_integer(zpc_now_data2 & zpc_now_data) + to_integer(reg_z), 17);
+                    end if;
+                    if p32_lo(16) = '1' then
+                      p32_b2 := to_unsigned(to_integer(zpc_now_data3) + 1, 9);
+                    else
+                      p32_b2 := to_unsigned(to_integer(zpc_now_data3) + 0, 9);
+                    end if;
+                    if p32_b2(8) = '1' then
+                      p32_b3 := to_unsigned(to_integer(zpc_now_data4) + 1, 9);
+                    else
+                      p32_b3 := to_unsigned(to_integer(zpc_now_data4) + 0, 9);
+                    end if;
+                    reg_addr_lsbs <= p32_lo(15 downto 0);
+                    reg_addr <= p32_lo(15 downto 0);
+                    reg_addr_msbs(7 downto 0) <= p32_b2(7 downto 0);
+                    reg_addr_msbs(15 downto 8) <= p32_b3(7 downto 0);
+                    pointer_carry <= p32_b2(8);
+                    if is_load = '1' or is_rmw = '1' then
+                      state <= LoadTarget;
+                    else
+                      state <= MicrocodeInterpret;
                     end if;
                   else
                     zpc_ptry <= '0';
