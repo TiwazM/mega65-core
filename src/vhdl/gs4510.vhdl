@@ -1296,6 +1296,10 @@ architecture Behavioural of gs4510 is
   signal zpc_pre : std_logic := '0';                    -- ... it did (for MicrocodeInterpret)
   signal zpc_rmwhit : std_logic;                        -- MicrocodeInterpret writes the RMW result, then decodes
   signal zpc_rmw_result : unsigned(7 downto 0);
+  -- stage 6: a zero-page load that hits completes in Cycle2
+  signal zpc_fastld : std_logic;                        -- Cycle2 reads the next opcode for this load
+  signal zpc_now_data : unsigned(7 downto 0);           -- the cache, read by the operand (+X/+Y) now
+  signal zpc_now_valid : std_logic;
   signal zpc_wfast : std_logic := '0';                  -- INW/DEW: WordOpWriteHigh then decodes
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
@@ -1714,6 +1718,16 @@ begin
                read_data + reg_y when reg_addressingmode = M_nnY else
                read_data;
   zpc_hit <= zpc_try and zpc_rvalid;
+  -- A load on $nn / $nn,X / $nn,Y at 40.5 MHz, not a Q operation (registers only: Cycle2's
+  -- memory access depends on it), and the cache looked up by the operand as it arrives
+  zpc_fastld <= '1' when cpuspeed_internal = x"40" and next_is_axyz32_instruction = '0'
+                and (reg_addressingmode = M_nn or reg_addressingmode = M_nnX or reg_addressingmode = M_nnY)
+                and (reg_instruction = I_LDA or reg_instruction = I_LDX or reg_instruction = I_LDY
+                     or reg_instruction = I_LDZ or reg_instruction = I_AND or reg_instruction = I_ORA
+                     or reg_instruction = I_EOR or reg_instruction = I_CMP or reg_instruction = I_CPX
+                     or reg_instruction = I_CPY or reg_instruction = I_CPZ or reg_instruction = I_BIT) else '0';
+  zpc_now_data <= zpc_ram(to_integer(zpc_raddr));
+  zpc_now_valid <= zpc_valid(to_integer(zpc_raddr));
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
   zpc_whit <= (zpc_try and zpc_rvalid and zpc_rvalid2 and zpc_word) when zpc_addr /= x"FF" else '0';
   -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
@@ -7534,10 +7548,40 @@ begin
                     memory_access_read := '0';
                     memory_access_write := '0';
                     if next_is_axyz32_instruction = '0' and temp_addr(15 downto 1) /= "000000000000000" then
+                      if zpc_fastld = '1' and zpc_now_valid = '1' then
+                        -- (fastcpu) a load from the cache, done now; the next opcode is being
+                        -- read in this cycle: 2 cycles
+                        case reg_instruction is
+                          when I_LDA => reg_a <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDX => reg_x <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDY => reg_y <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDZ => reg_z <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_AND => reg_a <= with_nz(reg_a and zpc_now_data);
+                          when I_ORA => reg_a <= with_nz(reg_a or zpc_now_data);
+                          when I_EOR => reg_a <= with_nz(reg_a xor zpc_now_data);
+                          when I_CMP => alu_op_cmp(reg_a, zpc_now_data);
+                          when I_CPX => alu_op_cmp(reg_x, zpc_now_data);
+                          when I_CPY => alu_op_cmp(reg_y, zpc_now_data);
+                          when I_CPZ => alu_op_cmp(reg_z, zpc_now_data);
+                          when others =>      -- I_BIT
+                            set_nz(reg_a and zpc_now_data);
+                            flag_n <= zpc_now_data(7);
+                            flag_v <= zpc_now_data(6);
+                        end case;
+                        if fast_fetch_state = InstructionDecode then
+                          pc_inc := '1';
+                        else
+                          pc_inc := '0';
+                        end if;
+                        report "monitor_instruction_strobe assert (zero-page cache load in Cycle2)";
+                        monitor_instruction_strobe <= '1';
+                        state <= fast_fetch_state;
+                      else
                       -- zero-page cache lookup (zpcache): MicrocodeInterpret next
                       zpc_try <= '1';
                       zpc_addr <= temp_addr(7 downto 0);
                       state <= MicrocodeInterpret;
+                      end if;
                     else
                       state <= LoadTarget;
                     end if;
@@ -7598,10 +7642,40 @@ begin
                     memory_access_read := '0';
                     memory_access_write := '0';
                     if next_is_axyz32_instruction = '0' and temp_addr(15 downto 1) /= "000000000000000" then
+                      if zpc_fastld = '1' and zpc_now_valid = '1' then
+                        -- (fastcpu) a load from the cache, done now; the next opcode is being
+                        -- read in this cycle: 2 cycles
+                        case reg_instruction is
+                          when I_LDA => reg_a <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDX => reg_x <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDY => reg_y <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDZ => reg_z <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_AND => reg_a <= with_nz(reg_a and zpc_now_data);
+                          when I_ORA => reg_a <= with_nz(reg_a or zpc_now_data);
+                          when I_EOR => reg_a <= with_nz(reg_a xor zpc_now_data);
+                          when I_CMP => alu_op_cmp(reg_a, zpc_now_data);
+                          when I_CPX => alu_op_cmp(reg_x, zpc_now_data);
+                          when I_CPY => alu_op_cmp(reg_y, zpc_now_data);
+                          when I_CPZ => alu_op_cmp(reg_z, zpc_now_data);
+                          when others =>      -- I_BIT
+                            set_nz(reg_a and zpc_now_data);
+                            flag_n <= zpc_now_data(7);
+                            flag_v <= zpc_now_data(6);
+                        end case;
+                        if fast_fetch_state = InstructionDecode then
+                          pc_inc := '1';
+                        else
+                          pc_inc := '0';
+                        end if;
+                        report "monitor_instruction_strobe assert (zero-page cache load in Cycle2)";
+                        monitor_instruction_strobe <= '1';
+                        state <= fast_fetch_state;
+                      else
                       -- zero-page cache lookup (zpcache): MicrocodeInterpret next
                       zpc_try <= '1';
                       zpc_addr <= temp_addr(7 downto 0);
                       state <= MicrocodeInterpret;
+                      end if;
                     else
                       state <= LoadTarget;
                     end if;
@@ -7618,10 +7692,40 @@ begin
                     memory_access_read := '0';
                     memory_access_write := '0';
                     if next_is_axyz32_instruction = '0' and temp_addr(15 downto 1) /= "000000000000000" then
+                      if zpc_fastld = '1' and zpc_now_valid = '1' then
+                        -- (fastcpu) a load from the cache, done now; the next opcode is being
+                        -- read in this cycle: 2 cycles
+                        case reg_instruction is
+                          when I_LDA => reg_a <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDX => reg_x <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDY => reg_y <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_LDZ => reg_z <= zpc_now_data; set_nz(zpc_now_data);
+                          when I_AND => reg_a <= with_nz(reg_a and zpc_now_data);
+                          when I_ORA => reg_a <= with_nz(reg_a or zpc_now_data);
+                          when I_EOR => reg_a <= with_nz(reg_a xor zpc_now_data);
+                          when I_CMP => alu_op_cmp(reg_a, zpc_now_data);
+                          when I_CPX => alu_op_cmp(reg_x, zpc_now_data);
+                          when I_CPY => alu_op_cmp(reg_y, zpc_now_data);
+                          when I_CPZ => alu_op_cmp(reg_z, zpc_now_data);
+                          when others =>      -- I_BIT
+                            set_nz(reg_a and zpc_now_data);
+                            flag_n <= zpc_now_data(7);
+                            flag_v <= zpc_now_data(6);
+                        end case;
+                        if fast_fetch_state = InstructionDecode then
+                          pc_inc := '1';
+                        else
+                          pc_inc := '0';
+                        end if;
+                        report "monitor_instruction_strobe assert (zero-page cache load in Cycle2)";
+                        monitor_instruction_strobe <= '1';
+                        state <= fast_fetch_state;
+                      else
                       -- zero-page cache lookup (zpcache): MicrocodeInterpret next
                       zpc_try <= '1';
                       zpc_addr <= temp_addr(7 downto 0);
                       state <= MicrocodeInterpret;
+                      end if;
                     else
                       state <= LoadTarget;
                     end if;
@@ -9425,7 +9529,7 @@ begin
            read_source,fastio_addr_next,
            pending_dma_address,dmagic_job_mapped_list,dat_bitplane_bank,
            ocean_cart_mode,ocean_cart_lo_bank,ocean_cart_hi_bank,
-           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata,zpc_fastrmw,zpc_rmwhit,zpc_rmw_result
+           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata,zpc_fastrmw,zpc_rmwhit,zpc_rmw_result,zpc_fastld
            )
     variable is_pending_dma_access_lower : std_logic := '1';
     variable memory_access_address : unsigned(27 downto 0) := x"FFFFFFF";
@@ -10037,22 +10141,23 @@ begin
           -- state).
           case reg_addressingmode is
             when M_nn =>
-              if (is_load='1' or is_rmw='1') and zpc_fastrmw = '0' then
+              if (is_load='1' or is_rmw='1') and zpc_fastrmw = '0' and zpc_fastld = '0' then
                 -- Wait state while waiting for address to become available
                 -- (fastcpu: not for an RMW that may run like a store, which reads the next opcode)
                 memory_access_read := '0';
                 memory_access_write := '0';
               end if;
             when M_nnX =>
-              if (is_load='1' or is_rmw='1') and zpc_fastrmw = '0' then
+              if (is_load='1' or is_rmw='1') and zpc_fastrmw = '0' and zpc_fastld = '0' then
                 -- Wait state while waiting for address to become available
                 -- (fastcpu: not for an RMW that may run like a store, which reads the next opcode)
                 memory_access_read := '0';
                 memory_access_write := '0';
               end if;
             when M_nnY =>
-              if is_load='1' or is_rmw='1' then
+              if (is_load='1' or is_rmw='1') and zpc_fastld = '0' then
                 -- Wait state while waiting for address to become available
+                -- (fastcpu: not for a load that may complete from the cache, which reads the next opcode)
                 memory_access_read := '0';
                 memory_access_write := '0';
               end if;
