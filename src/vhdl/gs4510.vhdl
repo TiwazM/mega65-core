@@ -1322,6 +1322,8 @@ architecture Behavioural of gs4510 is
   signal spc_rtshit : std_logic;                        -- the RTS state: both bytes valid
   signal spc_pushfast : std_logic;                      -- MicrocodeInterpret: a push that decodes next
   signal spc_popfast : std_logic;                       -- Pop: a pull that reads the next opcode
+  -- stage 14: an absolute read-modify-write whose WriteCommit decodes next
+  signal abs_rmwfast : std_logic;
   signal zpc_rmwok : std_logic := '0';
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
@@ -1779,6 +1781,15 @@ begin
                   and (reg_instruction = I_PHA or reg_instruction = I_PHP or reg_instruction = I_PHX
                        or reg_instruction = I_PHY or reg_instruction = I_PHZ)
                   and (reg_sph & reg_sp) /= reg_pc - 1 else '0';
+  -- (stage 14) from registers only; reg_addr is the target (+X), reg_pc the next opcode's address
+  abs_rmwfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+                 and (reg_addressingmode = M_nnnn or reg_addressingmode = M_nnnnX)
+                 and absolute32_addressing_enabled = '0' and next_is_axyz32_instruction = '0'
+                 and (reg_instruction = I_ASL or reg_instruction = I_LSR or reg_instruction = I_ROL
+                      or reg_instruction = I_ROR or reg_instruction = I_INC or reg_instruction = I_DEC
+                      or reg_instruction = I_TSB or reg_instruction = I_TRB)
+                 and reg_addr(15 downto 12) /= x"D" and reg_addr(15 downto 1) /= "000000000000000"
+                 and reg_addr /= reg_pc else '0';
   spc_popfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
                  and (reg_instruction = I_PLA or reg_instruction = I_PLX or reg_instruction = I_PLY
                       or reg_instruction = I_PLZ) else '0';
@@ -8637,6 +8648,12 @@ begin
               report "monitor_instruction_strobe assert (WriteCommit)";
               monitor_instruction_strobe <= '1';
               state <= normal_fetch_state;
+              if abs_rmwfast = '1' then
+                -- (stage 14) the next opcode, read by MicrocodeInterpret (at PC), is still in
+                -- memory_read_value (a write cycle does not update it): decode it next
+                pc_inc := '1';
+                state <= InstructionDecode;
+              end if;
             when LoadTarget =>
               -- If an instruction was preceeded with NEG / NEG, then the load
               -- is into all four registers, AXYZ, as a pseudo register.
