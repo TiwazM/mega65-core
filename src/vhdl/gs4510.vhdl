@@ -1310,6 +1310,18 @@ architecture Behavioural of gs4510 is
   signal zpc_sw : std_logic := '0';
   signal zpc_sa : integer range 0 to 1048575 := 0;
   signal zpc_sd : unsigned(7 downto 0) := x"00";
+  -- stage 12: the stack-page cache (spc), and pushes / pulls that skip InstructionFetch
+  signal spc_ram : zpc_ram_t := (others => x"00");
+  signal spc_ram2 : zpc_ram_t := (others => x"00");     -- (a second copy: SP+1 and SP+2 at once)
+  signal spc_valid : std_logic_vector(255 downto 0) := (others => '0');
+  signal spc_page : integer range 0 to 4095 := 0;      -- chip RAM page (bits 19..8) the stack page reads
+  signal spc_page_comb : integer range 0 to 4095 := 0;
+  signal spc_ok_comb : std_logic := '0';               -- the stack page reads chip RAM (not page 0)
+  signal spc_lo : unsigned(7 downto 0);                 -- the bytes at SP+1, SP+2 (RTS's return address)
+  signal spc_hi : unsigned(7 downto 0);
+  signal spc_rtshit : std_logic;                        -- the RTS state: both bytes valid
+  signal spc_pushfast : std_logic;                      -- MicrocodeInterpret: a push that decodes next
+  signal spc_popfast : std_logic;                       -- Pop: a pull that reads the next opcode
   signal zpc_rmwok : std_logic := '0';
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
@@ -1755,6 +1767,21 @@ begin
                       or reg_instruction = I_RMB or reg_instruction = I_SMB
                       or reg_instruction = I_INW or reg_instruction = I_DEW) else '0';
   zpc_rmwhit <= zpc_try and zpc_rmwok;
+  -- (stage 12) from registers only. SP+1 / SP+2 wrap within the page as the stack does with E set;
+  -- with E clear the stack crosses into the next page there, which the cache does not hold
+  spc_lo <= spc_ram(to_integer(reg_sp + 1));
+  spc_hi <= spc_ram2(to_integer(reg_sp + 2));
+  spc_rtshit <= '1' when cpuspeed_internal = x"40" and reg_addressingmode = M_impl
+                and spc_valid(to_integer(reg_sp + 1)) = '1' and spc_valid(to_integer(reg_sp + 2)) = '1'
+                and (flag_e = '1' or reg_sp(7 downto 1) /= "1111111") else '0';
+  spc_pushfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+                  and next_is_axyz32_instruction = '0'
+                  and (reg_instruction = I_PHA or reg_instruction = I_PHP or reg_instruction = I_PHX
+                       or reg_instruction = I_PHY or reg_instruction = I_PHZ)
+                  and (reg_sph & reg_sp) /= reg_pc - 1 else '0';
+  spc_popfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+                 and (reg_instruction = I_PLA or reg_instruction = I_PLX or reg_instruction = I_PLY
+                      or reg_instruction = I_PLZ) else '0';
   -- the byte MicrocodeInterpret computes into reg_t for these
   zpc_rmw_result <= zpc_rdata(6 downto 0) & '0' when reg_instruction = I_ASL else
                     '0' & zpc_rdata(7 downto 1) when reg_instruction = I_LSR else
@@ -1818,6 +1845,16 @@ begin
         end if;
       end if;
       zpc_fill_last <= zpc_fill_toggle;
+      -- (stage 12) the stack-page cache: no fills, a JSR's (or any) pushes write it
+      spc_page <= spc_page_comb;
+      if (cache_flushing = '1' and cache_flush_counter = 0) or spc_ok_comb = '0' or spc_page_comb /= spc_page
+        or cpuspeed_internal /= x"40" then
+        spc_valid <= (others => '0');
+      elsif zpc_sw = '1' and (zpc_sa / 256) = spc_page then
+        spc_ram(wa) <= zpc_sd;
+        spc_ram2(wa) <= zpc_sd;
+        spc_valid(wa) <= '1';
+      end if;
     end if;
   end process;
 
@@ -5689,6 +5726,14 @@ begin
               end if;
               stack_pop := '1';
               state <= RTS1;
+              if spc_rtshit = '1' then
+                -- (stage 12) both bytes from the stack-page cache: PC and SP as RTS1 / RTS2 would
+                -- set them, then RTS3 reads the opcode (the pop read issued now is ignored)
+                stack_pop := '0';
+                reg_sp <= reg_sp + 2;
+                reg_pc <= (spc_hi & spc_lo) + 1;
+                state <= RTS3;
+              end if;
             when RTS1 =>
               report "Setting PC-low during RTS";
               reg_pc(7 downto 0) <= memory_read_value;
@@ -9192,6 +9237,13 @@ begin
                 state <= fast_fetch_state;
                 memory_read_value := zpc_held;
               end if;
+              if spc_pushfast = '1' then
+                -- (stage 12) a push, run like a store: the memory access process writes it now;
+                -- the next opcode, read in InstructionDecode, is still in memory_read_value
+                -- (a write cycle does not update it) and is decoded next, PC already past it
+                pc_dec := '0';
+                state <= InstructionDecode;
+              end if;
               end if;
             when WordOpReadHigh =>
               state <= WordOpWriteLow;
@@ -9291,6 +9343,12 @@ begin
               report "monitor_instruction_strobe assert (Pop)";
               monitor_instruction_strobe <= '1';
               state <= normal_fetch_state;
+              if spc_popfast = '1' then
+                -- (stage 12) the memory access process reads at PC (the next opcode) now: decode
+                -- it next, as RTS3 does
+                pc_inc := '1';
+                state <= InstructionDecode;
+              end if;
             when others =>
               report "monitor_instruction_strobe assert (unknown CPU state)";
               monitor_instruction_strobe <= '1';
@@ -9650,6 +9708,7 @@ begin
     variable long_address_read_var : unsigned(27 downto 0) := x"FFFFFFF";
     variable long_address_write_var : unsigned(27 downto 0) := x"FFFFFFF";
     variable zpc_long_var : unsigned(27 downto 0) := x"FFFFFFF";
+    variable spc_long_var : unsigned(27 downto 0) := x"FFFFFFF";
 
     variable temp_addr : unsigned(15 downto 0) := x"0000";
     variable stack_pop : std_logic := '0';
@@ -10910,6 +10969,17 @@ begin
       zpc_ok_comb <= '1';
     else
       zpc_ok_comb <= '0';
+    end if;
+    -- (stage 12) the stack-page cache: the chip RAM page the stack page reads from, if it does
+    -- (not physical page 0, whose $00/$01 are the CPU port)
+    spc_long_var := resolve_address_to_long(reg_sph & x"00", false);
+    spc_page_comb <= to_integer(spc_long_var(19 downto 8));
+    if spc_long_var(27 downto 20) = x"00" and to_integer(spc_long_var(19 downto 0)) < chipram_size
+      and not (spc_long_var(19 downto 12) = x"1F" and spc_long_var(11) = '1')
+      and spc_long_var(19 downto 8) /= x"000" then
+      spc_ok_comb <= '1';
+    else
+      spc_ok_comb <= '0';
     end if;
     long_address_write <= long_address_write_var;
 
