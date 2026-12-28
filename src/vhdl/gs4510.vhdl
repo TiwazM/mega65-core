@@ -1287,6 +1287,10 @@ architecture Behavioural of gs4510 is
   signal zpc_ptry : std_logic := '0';                   -- Cycle3 follows a pointer lookup
   signal zpc_phit : std_logic;
   signal zpc_pfill : std_logic := '0';                  -- the pointer missed: its fetch fills the cache
+  -- INW/DEW $nn with both bytes in the cache: MicrocodeInterpret writes the low byte
+  signal zpc_word : std_logic := '0';                   -- the instruction is INW or DEW
+  signal zpc_wdec : std_logic := '0';                   -- ... DEW
+  signal zpc_whit : std_logic;
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
 
@@ -1705,6 +1709,7 @@ begin
                read_data;
   zpc_hit <= zpc_try and zpc_rvalid;
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
+  zpc_whit <= (zpc_try and zpc_rvalid and zpc_rvalid2 and zpc_word) when zpc_addr /= x"FF" else '0';
 
   zpcache: process (clock)
     variable wa : integer range 0 to 255;
@@ -7425,6 +7430,16 @@ begin
               monitor_ibytes(1) <= '1';
               reg_arg1 <= memory_read_value;
               reg_addr(7 downto 0) <= memory_read_value;
+              if reg_instruction = I_INW or reg_instruction = I_DEW then
+                zpc_word <= '1';
+              else
+                zpc_word <= '0';
+              end if;
+              if reg_instruction = I_DEW then
+                zpc_wdec <= '1';
+              else
+                zpc_wdec <= '0';
+              end if;
 
                                         -- Request ZP/stack cache read
                                         -- Cache lines are 4 bytes wide
@@ -7519,6 +7534,18 @@ begin
                     monitor_instruction_strobe <= '1';
                     state <= fast_fetch_state;
                     if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
+                  elsif cpuspeed_internal = x"40" then
+                    -- taken, at 40.5 MHz (fastcpu): the new PC now, as Cycle3 would
+                    -- form it (Cycle3's BRCOST charge is 0 at this speed): 3 cycles, not 4
+                    temp_addr := reg_pc +
+                                 to_integer(memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&
+                                            memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&memory_read_value(7)&
+                                            memory_read_value);
+                    pc_inc := '0';
+                    reg_pc <= temp_addr;
+                    report "monitor_instruction_strobe assert (8-bit branch taken, fastcpu)";
+                    monitor_instruction_strobe <= '1';
+                    state <= normal_fetch_state;
                   end if;
                 when M_InnY | M_InnZ =>
                   -- zero-page cache: look the pointer up (the byte and the one after it). Not
@@ -8638,6 +8665,25 @@ begin
                 zpc_try <= '0';
                 zpc_fill <= '1';
                 state <= MicrocodeInterpret;
+              elsif zpc_whit = '1' then
+                -- INW/DEW $nn, both bytes from the cache (fastcpu): the low byte is
+                -- written now (memory access process), the high byte next
+                zpc_try <= '0';
+                if zpc_wdec = '1' then
+                  temp_addr := (zpc_rdata2 & zpc_rdata) - 1;
+                else
+                  temp_addr := (zpc_rdata2 & zpc_rdata) + 1;
+                end if;
+                if temp_addr = x"0000" then
+                  flag_z <= '1';
+                else
+                  flag_z <= '0';
+                end if;
+                flag_n <= temp_addr(15);
+                reg_t <= temp_addr(7 downto 0);
+                reg_t_high <= temp_addr(15 downto 8);
+                reg_addr <= reg_addr + 1;
+                state <= WordOpWriteHigh;
               else
               if zpc_try = '1' then
                 memory_read_value := zpc_rdata;   -- zero-page cache hit
@@ -9324,7 +9370,7 @@ begin
            read_source,fastio_addr_next,
            pending_dma_address,dmagic_job_mapped_list,dat_bitplane_bank,
            ocean_cart_mode,ocean_cart_lo_bank,ocean_cart_hi_bank,
-           zpc_try,zpc_hit,zpc_phit
+           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata
            )
     variable is_pending_dma_access_lower : std_logic := '1';
     variable memory_access_address : unsigned(27 downto 0) := x"FFFFFFF";
@@ -10288,6 +10334,17 @@ begin
             memory_access_write := '0';
             memory_access_address := x"000"&reg_addr;
             memory_access_resolve_address := '1';
+          elsif zpc_whit = '1' then
+            -- INW/DEW $nn from the cache (fastcpu): write the new low byte
+            memory_access_read := '0';
+            memory_access_write := '1';
+            memory_access_address := x"000"&reg_addr;
+            memory_access_resolve_address := '1';
+            if zpc_wdec = '1' then
+              memory_access_wdata := zpc_rdata - 1;
+            else
+              memory_access_wdata := zpc_rdata + 1;
+            end if;
           else
 
           report "BACKGROUNDDMA: in MicrocodeInterpret";
