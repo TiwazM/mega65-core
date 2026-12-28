@@ -1304,6 +1304,9 @@ architecture Behavioural of gs4510 is
   signal zpc_now_data2 : unsigned(7 downto 0);
   signal zpc_now_valid2 : std_logic;
   signal zpc_wfast : std_logic := '0';                  -- INW/DEW: WordOpWriteHigh then decodes
+  -- stage 8: the lookup's part of zpc_whit / zpc_rmwhit, registered in Cycle2
+  signal zpc_wok : std_logic := '0';
+  signal zpc_rmwok : std_logic := '0';
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
 
@@ -1734,7 +1737,7 @@ begin
   zpc_now_data2 <= zpc_ram2(to_integer(zpc_raddr + 1));
   zpc_now_valid2 <= zpc_valid(to_integer(zpc_raddr + 1));
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
-  zpc_whit <= (zpc_try and zpc_rvalid and zpc_rvalid2 and zpc_word) when zpc_addr /= x"FF" else '0';
+  zpc_whit <= zpc_try and zpc_wok;
   -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
   -- not the page of the next opcode: Cycle2 reads that opcode instead of idling. From
   -- registers only (Cycle2's memory access depends on it).
@@ -1746,7 +1749,7 @@ begin
                       or reg_instruction = I_DEC or reg_instruction = I_TSB or reg_instruction = I_TRB
                       or reg_instruction = I_RMB or reg_instruction = I_SMB
                       or reg_instruction = I_INW or reg_instruction = I_DEW) else '0';
-  zpc_rmwhit <= (zpc_try and zpc_rvalid and zpc_pre and not zpc_word) when reg_addr /= x"D019" else '0';
+  zpc_rmwhit <= zpc_try and zpc_rmwok;
   -- the byte MicrocodeInterpret computes into reg_t for these
   zpc_rmw_result <= zpc_rdata(6 downto 0) & '0' when reg_instruction = I_ASL else
                     '0' & zpc_rdata(7 downto 1) when reg_instruction = I_LSR else
@@ -1770,6 +1773,21 @@ begin
         zpc_rvalid <= zpc_valid(to_integer(zpc_raddr));
         zpc_rdata2 <= zpc_ram2(to_integer(zpc_raddr + 1));
         zpc_rvalid2 <= zpc_valid(to_integer(zpc_raddr + 1));
+        -- (stage 8) the same conditions zpc_whit / zpc_rmwhit used to test in MicrocodeInterpret:
+        -- zpc_addr and reg_addr(7 downto 0) are this operand (+X), the instruction and B do not change
+        if zpc_valid(to_integer(zpc_raddr)) = '1' and zpc_valid(to_integer(zpc_raddr + 1)) = '1'
+          and zpc_raddr /= x"FF" and (reg_instruction = I_INW or reg_instruction = I_DEW) then
+          zpc_wok <= '1';
+        else
+          zpc_wok <= '0';
+        end if;
+        if zpc_valid(to_integer(zpc_raddr)) = '1' and zpc_fastrmw = '1'
+          and reg_instruction /= I_INW and reg_instruction /= I_DEW
+          and not (reg_b = x"D0" and zpc_raddr = x"19") then
+          zpc_rmwok <= '1';
+        else
+          zpc_rmwok <= '0';
+        end if;
       end if;
       wa := shadow_address_next mod 256;
       -- emptied on the first cycle of every ZP-cache flush (the old cache's
