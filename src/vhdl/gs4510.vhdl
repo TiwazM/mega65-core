@@ -1300,6 +1300,9 @@ architecture Behavioural of gs4510 is
   signal zpc_fastld : std_logic;                        -- Cycle2 reads the next opcode for this load
   signal zpc_now_data : unsigned(7 downto 0);           -- the cache, read by the operand (+X/+Y) now
   signal zpc_now_valid : std_logic;
+  -- stage 7: the pointer's high byte (the byte after), read by the operand now
+  signal zpc_now_data2 : unsigned(7 downto 0);
+  signal zpc_now_valid2 : std_logic;
   signal zpc_wfast : std_logic := '0';                  -- INW/DEW: WordOpWriteHigh then decodes
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
@@ -1728,6 +1731,8 @@ begin
                      or reg_instruction = I_CPY or reg_instruction = I_CPZ or reg_instruction = I_BIT) else '0';
   zpc_now_data <= zpc_ram(to_integer(zpc_raddr));
   zpc_now_valid <= zpc_valid(to_integer(zpc_raddr));
+  zpc_now_data2 <= zpc_ram2(to_integer(zpc_raddr + 1));
+  zpc_now_valid2 <= zpc_valid(to_integer(zpc_raddr + 1));
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
   zpc_whit <= (zpc_try and zpc_rvalid and zpc_rvalid2 and zpc_word) when zpc_addr /= x"FF" else '0';
   -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
@@ -7630,7 +7635,23 @@ begin
                   if absolute32_addressing_enabled = '0' and next_is_axyz32_instruction = '0'
                     and memory_read_value /= x"FF"
                     and not (reg_b = x"00" and memory_read_value(7 downto 1) = "0000000") then
-                    zpc_ptry <= '1';
+                    if zpc_now_valid = '1' and zpc_now_valid2 = '1' then
+                      -- (fastcpu) both pointer bytes are in the cache: the target address
+                      -- now, no Cycle3 (a load reads it next, a store writes it next)
+                      zpc_ptry <= '0';
+                      if reg_addressingmode = M_InnY then
+                        reg_addr <= to_unsigned(to_integer(zpc_now_data2 & zpc_now_data) + to_integer(reg_y), 16);
+                      else
+                        reg_addr <= to_unsigned(to_integer(zpc_now_data2 & zpc_now_data) + to_integer(reg_z), 16);
+                      end if;
+                      if is_load = '1' or is_rmw = '1' then
+                        state <= LoadTarget;
+                      else
+                        state <= MicrocodeInterpret;
+                      end if;
+                    else
+                      zpc_ptry <= '1';
+                    end if;
                   else
                     zpc_ptry <= '0';
                   end if;
