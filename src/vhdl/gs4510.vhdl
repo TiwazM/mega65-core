@@ -1261,6 +1261,31 @@ architecture Behavioural of gs4510 is
   signal cache_rdata : unsigned(35 downto 0);
   signal cache_wdata : unsigned(35 downto 0);
   signal cache_read_valid : std_logic := '0';
+
+  -- Zero-page read cache (zpc): see the zpcache process.
+  type zpc_ram_t is array (0 to 255) of unsigned(7 downto 0);
+  signal zpc_ram : zpc_ram_t := (others => x"00");
+  signal zpc_valid : std_logic_vector(255 downto 0) := (others => '0');
+  signal zpc_raddr : unsigned(7 downto 0);              -- the operand (+X/+Y) during Cycle2
+  signal zpc_rdata : unsigned(7 downto 0) := x"00";     -- its byte, captured at the end of Cycle2
+  signal zpc_rvalid : std_logic := '0';
+  signal zpc_try : std_logic := '0';                    -- MicrocodeInterpret follows a cache lookup
+  signal zpc_hit : std_logic;
+  signal zpc_fill : std_logic := '0';                   -- MicrocodeInterpret has the missed byte from memory
+  signal zpc_addr : unsigned(7 downto 0) := x"00";      -- base-page offset of the access
+  signal zpc_fill_toggle : std_logic := '0';
+  signal zpc_fill_last : std_logic := '0';
+  signal zpc_fill_addr : unsigned(7 downto 0) := x"00";
+  signal zpc_fill_data : unsigned(7 downto 0) := x"00";
+  signal zpc_page : integer range 0 to 4095 := 0;      -- chip RAM page (bits 19..8) the base page reads
+  signal zpc_page_comb : integer range 0 to 4095 := 0;
+  signal zpc_ok_comb : std_logic := '0';               -- the base page reads chip RAM
+  -- pointer fetch for ($nn),Y / ($nn),Z: a second copy of the RAM reads the byte after
+  signal zpc_ram2 : zpc_ram_t := (others => x"00");
+  signal zpc_rdata2 : unsigned(7 downto 0) := x"00";
+  signal zpc_rvalid2 : std_logic := '0';
+  signal zpc_ptry : std_logic := '0';                   -- Cycle3 follows a pointer lookup
+  signal zpc_phit : std_logic;
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
 
@@ -1669,6 +1694,50 @@ begin
     unsigned(doutr) => cache_rdata,
     dinl => std_logic_vector(cache_wdata)
     );
+
+  -- Zero-page read cache. In Cycle2 the operand byte (+X/+Y) addresses it; the
+  -- byte and its valid bit are captured as Cycle2 proceeds and held for
+  -- MicrocodeInterpret. Every chip RAM write to the page the base page reads
+  -- from is written through (snooped at the shadow RAM port), misses fill it.
+  zpc_raddr <= read_data + reg_x when reg_addressingmode = M_nnX else
+               read_data + reg_y when reg_addressingmode = M_nnY else
+               read_data;
+  zpc_hit <= zpc_try and zpc_rvalid;
+  zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
+
+  zpcache: process (clock)
+    variable wa : integer range 0 to 255;
+  begin
+    if rising_edge(clock) then
+      zpc_page <= zpc_page_comb;
+      if state = Cycle2 and proceed = '1' and phi_pause = '0' and all_pause = '0' then
+        zpc_rdata <= zpc_ram(to_integer(zpc_raddr));
+        zpc_rvalid <= zpc_valid(to_integer(zpc_raddr));
+        zpc_rdata2 <= zpc_ram2(to_integer(zpc_raddr + 1));
+        zpc_rvalid2 <= zpc_valid(to_integer(zpc_raddr + 1));
+      end if;
+      wa := shadow_address_next mod 256;
+      -- emptied on the first cycle of every ZP-cache flush (the old cache's
+      -- flush then runs on for 1024 cycles; this one needs only the one)
+      if (cache_flushing = '1' and cache_flush_counter = 0) or zpc_ok_comb = '0' or zpc_page_comb /= zpc_page
+        or cpuspeed_internal /= x"40" then
+        zpc_valid <= (others => '0');
+      elsif shadow_write_next = '1' and (shadow_address_next / 256) = zpc_page then
+        zpc_ram(wa) <= memory_access_wdata_next;
+        zpc_ram2(wa) <= memory_access_wdata_next;
+        if zpc_page /= 0 or wa > 1 then
+          zpc_valid(wa) <= '1';
+        end if;
+      elsif zpc_fill_toggle /= zpc_fill_last then
+        zpc_ram(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram2(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        if zpc_page /= 0 or zpc_fill_addr > 1 then
+          zpc_valid(to_integer(zpc_fill_addr)) <= '1';
+        end if;
+      end if;
+      zpc_fill_last <= zpc_fill_toggle;
+    end if;
+  end process;
 
   process (mathclock)
   begin
@@ -7416,7 +7485,14 @@ begin
                     -- Idle memory bus while latching address
                     memory_access_read := '0';
                     memory_access_write := '0';
-                    state <= LoadTarget;
+                    if next_is_axyz32_instruction = '0' and temp_addr(15 downto 1) /= "000000000000000" then
+                      -- zero-page cache lookup (zpcache): MicrocodeInterpret next
+                      zpc_try <= '1';
+                      zpc_addr <= temp_addr(7 downto 0);
+                      state <= MicrocodeInterpret;
+                    else
+                      state <= LoadTarget;
+                    end if;
                   else
                                         -- (reading next instruction argument byte as default action)
                     state <= MicrocodeInterpret;
@@ -7443,8 +7519,12 @@ begin
                     state <= fast_fetch_state;
                     if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
                   end if;
-                when M_InnY => null;
-                when M_InnZ => null;
+                when M_InnY | M_InnZ =>
+                  -- zero-page cache: look the pointer up (the byte and the one after it)
+                  if absolute32_addressing_enabled = '0' and next_is_axyz32_instruction = '0'
+                    and not (reg_b = x"00" and (memory_read_value(7 downto 1) = "0000000" or memory_read_value = x"FF")) then
+                    zpc_ptry <= '1';
+                  end if;
                 when M_nnX =>
                   temp_addr := reg_b & (memory_read_value + reg_X);
                   reg_addr <= temp_addr;
@@ -7452,7 +7532,14 @@ begin
                     -- Idle memory bus while latching address
                     memory_access_read := '0';
                     memory_access_write := '0';
-                    state <= LoadTarget;
+                    if next_is_axyz32_instruction = '0' and temp_addr(15 downto 1) /= "000000000000000" then
+                      -- zero-page cache lookup (zpcache): MicrocodeInterpret next
+                      zpc_try <= '1';
+                      zpc_addr <= temp_addr(7 downto 0);
+                      state <= MicrocodeInterpret;
+                    else
+                      state <= LoadTarget;
+                    end if;
                   else
                                         -- (reading next instruction argument byte as default action)
                     state <= MicrocodeInterpret;
@@ -7465,7 +7552,14 @@ begin
                     -- Idle memory bus while latching address
                     memory_access_read := '0';
                     memory_access_write := '0';
-                    state <= LoadTarget;
+                    if next_is_axyz32_instruction = '0' and temp_addr(15 downto 1) /= "000000000000000" then
+                      -- zero-page cache lookup (zpcache): MicrocodeInterpret next
+                      zpc_try <= '1';
+                      zpc_addr <= temp_addr(7 downto 0);
+                      state <= MicrocodeInterpret;
+                    else
+                      state <= LoadTarget;
+                    end if;
                   else
                                         -- (reading next instruction argument byte as default action)
                     state <= MicrocodeInterpret;
@@ -7744,11 +7838,31 @@ begin
                     temp_addr := reg_b&reg_arg1;
                     reg_addr <= temp_addr + 1;
                     state <= InnYReadVectorLow;
+                    zpc_ptry <= '0';
+                    if zpc_phit = '1' then
+                      -- pointer from the zero-page cache: straight to the target
+                      reg_addr <= to_unsigned(to_integer(zpc_rdata2 & zpc_rdata) + to_integer(reg_y), 16);
+                      if is_load = '1' or is_rmw = '1' then
+                        state <= LoadTarget;
+                      else
+                        state <= MicrocodeInterpret;
+                      end if;
+                    end if;
                   when M_InnZ =>
                     temp_addr := reg_b&reg_arg1;
                     reg_addr <= temp_addr + 1;
                     report "VAL32: InnZReadVectorLow read address set to $"& to_hstring(memory_access_address);
                     state <= InnZReadVectorLow;
+                    zpc_ptry <= '0';
+                    if zpc_phit = '1' then
+                      -- pointer from the zero-page cache: straight to the target
+                      reg_addr <= to_unsigned(to_integer(zpc_rdata2 & zpc_rdata) + to_integer(reg_z), 16);
+                      if is_load = '1' or is_rmw = '1' then
+                        state <= LoadTarget;
+                      else
+                        state <= MicrocodeInterpret;
+                      end if;
+                    end if;
                   when M_rr =>
                     temp_addr := reg_pc +
                                  to_integer(reg_arg1(7)&reg_arg1(7)&reg_arg1(7)&reg_arg1(7)&
@@ -8484,6 +8598,23 @@ begin
                 end if;
               end if;
             when MicrocodeInterpret =>
+              if zpc_try = '1' and zpc_hit = '0' then
+                -- zero-page cache miss: the read is issued now (as LoadTarget
+                -- would), the instruction runs next cycle with the byte
+                zpc_try <= '0';
+                zpc_fill <= '1';
+                state <= MicrocodeInterpret;
+              else
+              if zpc_try = '1' then
+                memory_read_value := zpc_rdata;   -- zero-page cache hit
+                zpc_try <= '0';
+              end if;
+              if zpc_fill = '1' then
+                zpc_fill <= '0';
+                zpc_fill_addr <= zpc_addr;
+                zpc_fill_data <= memory_read_value;
+                zpc_fill_toggle <= not zpc_fill_toggle;
+              end if;
                                         -- By this stage we have the address of the operand in
                                         -- reg_addr, and if it is a load instruction then the contents
                                         -- will be in memory_read_value
@@ -8728,6 +8859,7 @@ begin
                   reg_microcode.mcPop or reg_microcode.mcBRK) = '0' then
                 report "monitor_instruction_strobe assert (MicrocodeInterpret -- no special)";
                 monitor_instruction_strobe <= '1';
+              end if;
               end if;
             when WordOpReadHigh =>
               state <= WordOpWriteLow;
@@ -9157,7 +9289,8 @@ begin
            dat_even,dat_bitplane_addresses,dat_offset_drive,georam_blockmask,vdc_reg_num,vdc_enabled,shadow_address_next,
            read_source,fastio_addr_next,
            pending_dma_address,dmagic_job_mapped_list,dat_bitplane_bank,
-           ocean_cart_mode,ocean_cart_lo_bank,ocean_cart_hi_bank
+           ocean_cart_mode,ocean_cart_lo_bank,ocean_cart_hi_bank,
+           zpc_try,zpc_hit,zpc_phit
            )
     variable is_pending_dma_access_lower : std_logic := '1';
     variable memory_access_address : unsigned(27 downto 0) := x"FFFFFFF";
@@ -9176,6 +9309,7 @@ begin
 
     variable long_address_read_var : unsigned(27 downto 0) := x"FFFFFFF";
     variable long_address_write_var : unsigned(27 downto 0) := x"FFFFFFF";
+    variable zpc_long_var : unsigned(27 downto 0) := x"FFFFFFF";
 
     variable temp_addr : unsigned(15 downto 0) := x"0000";
     variable stack_pop : std_logic := '0';
@@ -9875,18 +10009,22 @@ begin
                 memory_access_resolve_address := '1';
               when M_InnY =>
                 temp_addr := reg_b&reg_arg1;
-                memory_access_read := '1';
-                report "MEMORY Setting memory_access_address to BP for InnY ($"
-                  & to_hstring(temp_addr) & ").";
-                memory_access_address := x"000"&temp_addr;
-                memory_access_resolve_address := '1';
+                if not (zpc_phit = '1' and is_load = '0' and is_rmw = '0') then
+                  memory_access_read := '1';
+                  report "MEMORY Setting memory_access_address to BP for InnY ($"
+                    & to_hstring(temp_addr) & ").";
+                  memory_access_address := x"000"&temp_addr;
+                  memory_access_resolve_address := '1';
+                end if;
               when M_InnZ =>
                 temp_addr := reg_b&reg_arg1;
-                memory_access_read := '1';
-                report "MEMORY Setting memory_access_address to BP for InnZ ($"
-                  & to_hstring(temp_addr) & ").";
-                memory_access_address := x"000"&temp_addr;
-                memory_access_resolve_address := '1';
+                if not (zpc_phit = '1' and is_load = '0' and is_rmw = '0') then
+                  memory_access_read := '1';
+                  report "MEMORY Setting memory_access_address to BP for InnZ ($"
+                    & to_hstring(temp_addr) & ").";
+                  memory_access_address := x"000"&temp_addr;
+                  memory_access_resolve_address := '1';
+                end if;
               when M_nnX =>
                 temp_addr := reg_b & (reg_arg1 + reg_X);
                 if is_load='1' or is_rmw='1' then
@@ -10110,6 +10248,13 @@ begin
             report "VAL32: memory_access_address=$" & to_hstring(memory_access_address);
           end if;
         when MicrocodeInterpret =>
+          if zpc_try = '1' and zpc_hit = '0' then
+            -- zero-page cache miss: read the operand
+            memory_access_read := '1';
+            memory_access_write := '0';
+            memory_access_address := x"000"&reg_addr;
+            memory_access_resolve_address := '1';
+          else
 
           report "BACKGROUNDDMA: in MicrocodeInterpret";
 
@@ -10167,6 +10312,7 @@ begin
 
             end if;
 
+          end if;
           end if;
         when PushWordLow =>
           stack_push := '1';
@@ -10394,6 +10540,16 @@ begin
     shadow_write_next <= shadow_write_var;
 
     long_address_read <= long_address_read_var;
+
+    -- zero-page cache: the chip RAM page the base page reads from, if it does
+    zpc_long_var := resolve_address_to_long(reg_b & x"00", false);
+    zpc_page_comb <= to_integer(zpc_long_var(19 downto 8));
+    if zpc_long_var(27 downto 20) = x"00" and to_integer(zpc_long_var(19 downto 0)) < chipram_size
+      and not (zpc_long_var(19 downto 12) = x"1F" and zpc_long_var(11) = '1') then
+      zpc_ok_comb <= '1';
+    else
+      zpc_ok_comb <= '0';
+    end if;
     long_address_write <= long_address_write_var;
 
     debug_read_dbg_out <= memory_access_read;
