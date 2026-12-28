@@ -8075,6 +8075,16 @@ begin
                     if reg_instruction = I_JSR or reg_instruction = I_BSR then
                       dec_sp := '1';
                       state <= CallSubroutine;
+                    elsif reg_instruction = I_JMP and cpuspeed_internal = x"40" then
+                      -- (stage 11) JMP $nnnn at 40.5 MHz: the new PC now, as MicrocodeInterpret's
+                      -- mcJump would set it a cycle later, and what MicrocodeInterpret does besides
+                      -- for JMP (the 32-bit pointer flag reset, the monitor strobe): 4 cycles, not 5
+                      pc_inc := '0';
+                      reg_pc <= memory_read_value & reg_addr(7 downto 0);
+                      absolute32_addressing_enabled <= '0';
+                      report "monitor_instruction_strobe assert (JMP $nnnn, fastcpu)";
+                      monitor_instruction_strobe <= '1';
+                      state <= normal_fetch_state;
                     else
                       if is_load='1' or is_rmw='1' then
                         -- Idle memory bus while latching address
