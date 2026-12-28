@@ -1286,6 +1286,7 @@ architecture Behavioural of gs4510 is
   signal zpc_rvalid2 : std_logic := '0';
   signal zpc_ptry : std_logic := '0';                   -- Cycle3 follows a pointer lookup
   signal zpc_phit : std_logic;
+  signal zpc_pfill : std_logic := '0';                  -- the pointer missed: its fetch fills the cache
   signal cache_flushing : std_logic := '1';
   signal cache_flush_counter : unsigned(9 downto 0) := (others => '0');
 
@@ -7520,10 +7521,15 @@ begin
                     if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
                   end if;
                 when M_InnY | M_InnZ =>
-                  -- zero-page cache: look the pointer up (the byte and the one after it)
+                  -- zero-page cache: look the pointer up (the byte and the one after it). Not
+                  -- for a pointer at $FF: the CPU reads its high byte from the next page
+                  -- (reg_b&reg_arg1 + 1 is a 16-bit sum), which the cache does not hold
                   if absolute32_addressing_enabled = '0' and next_is_axyz32_instruction = '0'
-                    and not (reg_b = x"00" and (memory_read_value(7 downto 1) = "0000000" or memory_read_value = x"FF")) then
+                    and memory_read_value /= x"FF"
+                    and not (reg_b = x"00" and memory_read_value(7 downto 1) = "0000000") then
                     zpc_ptry <= '1';
+                  else
+                    zpc_ptry <= '0';
                   end if;
                 when M_nnX =>
                   temp_addr := reg_b & (memory_read_value + reg_X);
@@ -7839,6 +7845,7 @@ begin
                     reg_addr <= temp_addr + 1;
                     state <= InnYReadVectorLow;
                     zpc_ptry <= '0';
+                    zpc_pfill <= zpc_ptry and not zpc_phit;
                     if zpc_phit = '1' then
                       -- pointer from the zero-page cache: straight to the target
                       reg_addr <= to_unsigned(to_integer(zpc_rdata2 & zpc_rdata) + to_integer(reg_y), 16);
@@ -7854,6 +7861,7 @@ begin
                     report "VAL32: InnZReadVectorLow read address set to $"& to_hstring(memory_access_address);
                     state <= InnZReadVectorLow;
                     zpc_ptry <= '0';
+                    zpc_pfill <= zpc_ptry and not zpc_phit;
                     if zpc_phit = '1' then
                       -- pointer from the zero-page cache: straight to the target
                       reg_addr <= to_unsigned(to_integer(zpc_rdata2 & zpc_rdata) + to_integer(reg_z), 16);
@@ -8134,9 +8142,22 @@ begin
                 state <= MicrocodeInterpret;
               end if;
             when InnYReadVectorLow =>
+              if zpc_pfill = '1' then
+                -- zero-page cache: keep the low pointer byte it missed
+                zpc_fill_addr <= reg_arg1;
+                zpc_fill_data <= memory_read_value;
+                zpc_fill_toggle <= not zpc_fill_toggle;
+              end if;
               reg_addr(7 downto 0) <= memory_read_value;
               state <= InnYReadVectorHigh;
             when InnYReadVectorHigh =>
+              if zpc_pfill = '1' then
+                -- zero-page cache: keep the high pointer byte it missed
+                zpc_pfill <= '0';
+                zpc_fill_addr <= reg_arg1 + 1;
+                zpc_fill_data <= memory_read_value;
+                zpc_fill_toggle <= not zpc_fill_toggle;
+              end if;
               reg_addr <=
                 to_unsigned(to_integer(memory_read_value&reg_addr(7 downto 0))
                             + to_integer(reg_y),16);
@@ -8150,6 +8171,12 @@ begin
                 state <= MicrocodeInterpret;
               end if;
             when InnZReadVectorLow =>
+              if zpc_pfill = '1' then
+                -- zero-page cache: keep the low pointer byte it missed
+                zpc_fill_addr <= reg_arg1;
+                zpc_fill_data <= memory_read_value;
+                zpc_fill_toggle <= not zpc_fill_toggle;
+              end if;
               report "VAL32: InnZReadVectorLow value read as $" & to_hstring(memory_read_value)
                 & ", memory_access_address was $" & to_hstring(memory_access_address);
               reg_addr_lsbs(7 downto 0) <= memory_read_value;
@@ -8220,6 +8247,13 @@ begin
                 state <= MicrocodeInterpret;
               end if;
             when InnZReadVectorHigh =>
+              if zpc_pfill = '1' then
+                -- zero-page cache: keep the high pointer byte it missed
+                zpc_pfill <= '0';
+                zpc_fill_addr <= reg_arg1 + 1;
+                zpc_fill_data <= memory_read_value;
+                zpc_fill_toggle <= not zpc_fill_toggle;
+              end if;
               if (next_is_axyz32_instruction='1') and (reg_instruction/=I_LDA) then
                 -- only bp-ind-z-idx ops are ORA, AND, EOR, ADC, STA, LDA, CMP, SBC
                 report "VAL32/ABS16: not adding value of Z for 32-bit opcode XXXQ ($nn) because it is using 32-bit AXYZ register";
