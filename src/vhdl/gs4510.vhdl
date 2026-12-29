@@ -1293,6 +1293,48 @@ architecture Behavioural of gs4510 is
   -- stage 19: HWERRATA:2
   signal fastcpu_errata : std_logic := '0';             -- errata level 2 or more (registered)
   signal fastcpu_on : std_logic;                        -- 40.5 MHz and that: the fast paths run
+  -- stage 20: the lookahead (sim/stage20-design.md). A 2 KB cache of chip RAM bytes, indexed by
+  -- physical address bits 10..0, each entry valid & tag (bits 19..11) & byte; three copies read
+  -- at PC, PC+1, PC+2, a fourth (valid & tag) at the snooped write's address
+  type lac_ram_t is array (0 to 2047) of unsigned(17 downto 0);
+  type lac_tag_t is array (0 to 2047) of unsigned(9 downto 0);
+  signal lac_ram0 : lac_ram_t := (others => (others => '0'));
+  signal lac_ram1 : lac_ram_t := (others => (others => '0'));
+  signal lac_ram2 : lac_ram_t := (others => (others => '0'));
+  signal lac_rams : lac_tag_t := (others => (others => '0'));
+  signal lac_e0 : unsigned(17 downto 0);                -- the entries at PC, PC+1, PC+2
+  signal lac_e1 : unsigned(17 downto 0);
+  signal lac_e2 : unsigned(17 downto 0);
+  signal lac_es : unsigned(9 downto 0);                 -- ... at the snooped write's address
+  signal lac_fill : std_logic;                          -- read_data is an instruction byte from chip RAM
+  signal la_hp_comb : unsigned(11 downto 0) := x"000";  -- chip RAM page (19..8) PC's page reads, now
+  signal la_hok_comb : std_logic := '0';
+  signal la_dp_comb : unsigned(11 downto 0) := x"000";  -- ... la_pc's page, now
+  signal la_dok_comb : std_logic := '0';
+  signal la_cls_c : unsigned(2 downto 0);               -- class of the byte at PC (la_class)
+  signal la_hit : std_logic;                            -- the hook may step over the instruction at PC
+  signal la_next : unsigned(15 downto 0);               -- ... to here
+  signal la_abort : std_logic;                          -- InstructionDecode: the lookahead's bytes are stale
+  signal la : std_logic := '0';                         -- InstructionDecode: run la_op from these registers
+  signal la_pc : unsigned(15 downto 0) := x"0000";      -- its address
+  signal la_op : unsigned(7 downto 0) := x"00";
+  signal la_b1 : unsigned(7 downto 0) := x"00";
+  signal la_b2 : unsigned(7 downto 0) := x"00";
+  signal la_cls : unsigned(2 downto 0) := "000";
+  signal la_page : unsigned(11 downto 0) := x"000";     -- la_hp_comb at the hook
+
+  -- (stage 20) what the lookahead runs: 1 immediate, 2 8-bit branch, 3 16-bit branch (not BSR),
+  -- 4 JMP $nnnn; 0 anything else (the 4510's opcodes, emu6502 = '0')
+  function la_class(op : unsigned(7 downto 0)) return unsigned is
+  begin
+    case op is
+      when x"09" | x"29" | x"49" | x"69" | x"89" | x"A0" | x"A2" | x"A3" | x"A9" | x"C0" | x"C2" | x"C9" | x"E0" | x"E9" => return "001";
+      when x"10" | x"30" | x"50" | x"70" | x"80" | x"90" | x"B0" | x"D0" | x"F0" => return "010";
+      when x"13" | x"33" | x"53" | x"73" | x"83" | x"93" | x"B3" | x"D3" | x"F3" => return "011";
+      when x"4C" => return "100";
+      when others => return "000";
+    end case;
+  end function la_class;
   -- stage 18: STQ / a Q read-modify-write ends on its last write
   signal q18_pfast : std_logic := '0';                  -- [$nn],Z: Cycle2 had the pointer from the cache
   signal q18_win : unsigned(7 downto 0);                -- next opcode - target, low 8 bits
@@ -1792,6 +1834,51 @@ begin
   -- (stage 19) HWERRATA:2: every fast path, and the caches they keep, only at 40.5 MHz and
   -- from errata level 2; below that the caches are emptied every cycle, as below 40.5 MHz
   fastcpu_on <= '1' when cpuspeed_internal = x"40" and fastcpu_errata = '1' else '0';
+  -- (stage 20) the lookahead's lookup. The hook (InstructionDecode next, the opcode read at PC
+  -- now) may step PC over the whole instruction when its bytes are in the cache: PC's page reads
+  -- chip RAM now, with physical bits 10..8 those of PC (the index), every byte valid and tagged
+  -- with that page, inside it, not in $Dxxx, and not the write issued last cycle (the cache has
+  -- it a cycle later)
+  lac_e0 <= lac_ram0(to_integer(reg_pc(10 downto 0)));
+  lac_e1 <= lac_ram1(to_integer(reg_pc(10 downto 8) & (reg_pc(7 downto 0) + 1)));
+  lac_e2 <= lac_ram2(to_integer(reg_pc(10 downto 8) & (reg_pc(7 downto 0) + 2)));
+  lac_es <= lac_rams(zpc_sa mod 2048);
+  la_cls_c <= la_class(lac_e0(7 downto 0));
+  la_hit <= '1' when fastcpu_on = '1' and emu6502 = '0' and la_cls_c /= "000"
+            and reg_pc(15 downto 12) /= x"D"
+            and la_hok_comb = '1' and la_hp_comb(2 downto 0) = reg_pc(10 downto 8)
+            and lac_e0(17) = '1' and lac_e0(16 downto 8) = la_hp_comb(11 downto 3)
+            and lac_e1(17) = '1' and lac_e1(16 downto 8) = la_hp_comb(11 downto 3)
+            and ((la_cls_c(2 downto 1) = "01" and la_cls_c(0) = '0' and reg_pc(7 downto 0) /= x"FF")
+                 or (la_cls_c = "001" and reg_pc(7 downto 0) /= x"FF")
+                 or ((la_cls_c = "011" or la_cls_c = "100") and reg_pc(7 downto 1) /= "1111111"
+                     and lac_e2(17) = '1' and lac_e2(16 downto 8) = la_hp_comb(11 downto 3)))
+            and not (zpc_sw = '1' and to_unsigned(zpc_sa / 256, 12) = la_hp_comb
+                     and (to_unsigned(zpc_sa mod 256, 8) - reg_pc(7 downto 0)) < to_unsigned(3, 8))
+            else '0';
+  la_next <= lac_e2(7 downto 0) & lac_e1(7 downto 0) when la_cls_c = "100" else
+             reg_pc + 3 when la_cls_c = "011" else
+             reg_pc + 2;
+  -- InstructionDecode with the lookahead: what the hook saw may be stale when the write issued in
+  -- the hook's cycle (zpc_sw now) reached these bytes, or the page's mapping changed since; and a
+  -- Q prefix or a far JMP is the old path's business
+  la_abort <= '1' when (zpc_sw = '1' and to_unsigned(zpc_sa / 256, 12) = la_page
+                        and (to_unsigned(zpc_sa mod 256, 8) - la_pc(7 downto 0)) < to_unsigned(3, 8))
+                       or la_dok_comb = '0' or la_dp_comb /= la_page
+                       or next_is_axyz32_instruction = '1'
+                       or (la_cls = "100" and flat32_address = '1' and flat32_enabled = '1')
+              else '0';
+  -- an instruction byte read from chip RAM last cycle: (shadow_address, read_data) is what that
+  -- address held, so a fill is never wrong, only perhaps wasted
+  lac_fill <= '1' when fastcpu_on = '1' and mem_reading = '1' and read_source = Shadow
+                   and proceed = '1' and phi_pause = '0' and all_pause = '0'
+                   and ((state = InstructionDecode and la = '0') or state = Cycle2
+                        or (state = Cycle3 and (reg_addressingmode = M_nnnn or reg_addressingmode = M_nnnnX
+                                                or reg_addressingmode = M_nnnnY or reg_addressingmode = M_rrrr
+                                                or reg_addressingmode = M_Innnn or reg_addressingmode = M_InnnnX
+                                                or reg_addressingmode = M_nnrr or reg_addressingmode = M_immnnnn))
+                        or (state = MicrocodeInterpret and reg_addressingmode = M_immnn))
+              else '0';
   -- (stage 18) the next opcode was read before the writes (Cycle2 / Cycle3 for STQ, Execute32
   -- for a read-modify-write), and none of the four writes can change what that read saw or
   -- what InstructionFetch would do: not onto the opcode's byte (low 8 bits: MAP moves memory
@@ -1872,6 +1959,7 @@ begin
 
   zpcache: process (clock)
     variable wa : integer range 0 to 255;
+    variable lwa : integer range 0 to 2047;
   begin
     if rising_edge(clock) then
       zpc_page <= zpc_page_comb;
@@ -1924,6 +2012,24 @@ begin
         end if;
       end if;
       zpc_fill_last <= zpc_fill_toggle;
+      -- (stage 20) the lookahead cache. A chip RAM write (registered, as above) rewrites a byte
+      -- the cache holds, at every errata level, so that it never goes stale; an instruction byte
+      -- read from chip RAM fills it. A write and a fill never come in one cycle (the access a
+      -- cycle earlier was one or the other)
+      if zpc_sw = '1' then
+        lwa := zpc_sa mod 2048;
+        if lac_es = '1' & to_unsigned(zpc_sa / 2048, 9) then
+          lac_ram0(lwa) <= '1' & to_unsigned(zpc_sa / 2048, 9) & zpc_sd;
+          lac_ram1(lwa) <= '1' & to_unsigned(zpc_sa / 2048, 9) & zpc_sd;
+          lac_ram2(lwa) <= '1' & to_unsigned(zpc_sa / 2048, 9) & zpc_sd;
+        end if;
+      elsif lac_fill = '1' then
+        lwa := shadow_address mod 2048;
+        lac_ram0(lwa) <= '1' & to_unsigned(shadow_address / 2048, 9) & read_data;
+        lac_ram1(lwa) <= '1' & to_unsigned(shadow_address / 2048, 9) & read_data;
+        lac_ram2(lwa) <= '1' & to_unsigned(shadow_address / 2048, 9) & read_data;
+        lac_rams(lwa) <= '1' & to_unsigned(shadow_address / 2048, 9);
+      end if;
       -- (stage 19) HWERRATA:2, registered here (the level is a register in sdcardio)
       if hw_errata_level >= to_unsigned(2, 8) then
         fastcpu_errata <= '1';
@@ -2323,6 +2429,7 @@ begin
       wait_states <= (others => '0');
       wait_states_non_zero <= '0';
       mem_reading <= '0';
+      la <= '0';
 
     end procedure reset_cpu_state;
 
@@ -4325,6 +4432,8 @@ begin
     variable memory_access_wdata : unsigned(7 downto 0) := x"FF";
 
     variable pc_inc : std_logic := '0';
+    variable la_go : std_logic := '0';     -- (stage 20) InstructionDecode next, the opcode read at PC now
+    variable la_done : std_logic := '0';   -- (stage 20) the lookahead's instruction ends in InstructionDecode
     variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
     variable zpc_add9 : unsigned(8 downto 0) := (others => '0');   -- (fastcpu) binary ADC/SBC in Cycle2
     variable p32_lo : unsigned(16 downto 0) := (others => '0');     -- (stage 16) [$nn],Z: bytes 0-1 + Z
@@ -5499,6 +5608,7 @@ begin
 
                                         -- By default we are doing nothing new.
       pc_inc := '0'; pc_dec := '0'; dec_sp := '0';
+      la_go := '0';
       stack_pop := '0'; stack_push := '0';
 
       memory_access_read := '0';
@@ -5738,6 +5848,7 @@ begin
           report "CPU state = " & processor_state'image(state) & ", PC=$" & to_hstring(reg_pc) severity note;
 
           pop_a <= '0'; pop_x <= '0'; pop_y <= '0'; pop_z <= '0';
+          la <= '0';
           pop_p <= '0';
 
           proceeds_per_frame <= proceeds_per_frame + 1;
@@ -7162,8 +7273,133 @@ begin
                                         -- Normal instruction execution
                 state <= InstructionDecode;
                 pc_inc := '1';
+                la_go := '1';
               end if;
             when InstructionDecode =>
+              if la = '1' then
+              -- (stage 20) the lookahead: this instruction is la_op, la_b1, la_b2 (looked up as its
+              -- opcode was read), PC is past it (or a JMP's target) and the memory access process
+              -- reads the opcode there now. memory_read_value holds la_op; the registers are used
+              bt_pred <= '0';
+              bt_we <= '0';
+              q18_pfast <= '0';
+              disassemble_last_instruction;
+              last_instruction_pc <= la_pc;
+              last_opcode <= la_op;
+              last_byte2 <= la_b1;
+              last_byte3 <= la_b2;
+              if la_cls = "011" or la_cls = "100" then
+                last_bytecount <= 3;
+              else
+                last_bytecount <= 2;
+              end if;
+              reg_microcode <= microcode_lut(instruction_lut(to_integer('0' & la_op)));
+              reg_addressingmode <= mode_lut(to_integer('0' & la_op));
+              reg_instruction <= instruction_lut(to_integer('0' & la_op));
+              phi_add_backlog <= '1';
+              phi_new_backlog <= cycle_count_lut(to_integer(timing6502 & la_op));
+              if la_abort = '1' then
+                -- fetch it again, from its first byte
+                report "LOOKAHEAD: abort at $" & to_hstring(la_pc);
+                pc_inc := '0';
+                reg_pc <= la_pc;
+                state <= InstructionFetch;
+              elsif (hypervisor_mode='0') and (no_interrupt = '0')
+                and ((irq_pending='1' and flag_i='0') or nmi_pending='1')
+                and (monitor_irq_inhibit = '0') then
+                -- as InstructionDecode: PC back to the instruction
+                report "Interrupt detected (lookahead), PC back to $" & to_hstring(la_pc);
+                state <= Interrupt;
+                reg_pc <= la_pc;
+                pc_inc := '0';
+                reg_instruction <= I_SEI;
+              else
+                reg_opcode <= la_op;
+                monitor_opcode <= la_op;
+                monitor_arg1 <= la_b1;
+                monitor_instructionpc <= la_pc;
+                if la_cls = "011" or la_cls = "100" then
+                  monitor_arg2 <= la_b2;
+                  monitor_ibytes <= "0011";
+                else
+                  monitor_ibytes <= "0010";
+                end if;
+                monitor_instruction <= to_unsigned(instruction'pos(instruction_lut(to_integer('0' & la_op))),8);
+                monitor_instruction_strobe <= '1';
+                absolute32_addressing_enabled <= '0';
+                flat32_address <= '0';
+                flat32_address_prime <= '0';
+                value32_enabled <= '0';
+                next_is_axyz32_instruction <= '0';
+                no_interrupt <= '0';
+                is_rmw <= '0';
+                is_load <= '0';
+                rmw_dummy_write_done <= '0';
+                la_done := '1';
+                case la_cls is
+                  when "001" =>
+                    -- an immediate: as MicrocodeInterpret does it with the operand
+                    case la_op is
+                      when x"A9" => reg_a <= la_b1; set_nz(la_b1);
+                      when x"A2" => reg_x <= la_b1; set_nz(la_b1);
+                      when x"A0" => reg_y <= la_b1; set_nz(la_b1);
+                      when x"A3" => reg_z <= la_b1; set_nz(la_b1);
+                      when x"29" => reg_a <= with_nz(reg_a and la_b1);
+                      when x"09" => reg_a <= with_nz(reg_a or la_b1);
+                      when x"49" => reg_a <= with_nz(reg_a xor la_b1);
+                      when x"C9" => alu_op_cmp(reg_a, la_b1);
+                      when x"E0" => alu_op_cmp(reg_x, la_b1);
+                      when x"C0" => alu_op_cmp(reg_y, la_b1);
+                      when x"C2" => alu_op_cmp(reg_z, la_b1);
+                      when x"89" =>
+                        set_nz(reg_a and la_b1);
+                        flag_n <= la_b1(7);
+                        flag_v <= la_b1(6);
+                      when x"69" =>
+                        add_result := alu_op_add(reg_a, la_b1);
+                        reg_a <= add_result(7 downto 0);
+                        flag_c <= add_result(8);  flag_z <= add_result(9);
+                        flag_v <= add_result(10); flag_n <= add_result(11);
+                      when others =>      -- x"E9"
+                        add_result := alu_op_sub(reg_a, la_b1);
+                        reg_a <= add_result(7 downto 0);
+                        flag_c <= add_result(8);  flag_z <= add_result(9);
+                        flag_v <= add_result(10); flag_n <= add_result(11);
+                    end case;
+                  when "010" | "011" =>
+                    -- a branch: taken, PC to the target (as Cycle2 / B16TakeBranch form it) and
+                    -- InstructionFetch; not taken, the opcode after it is being read
+                    if la_op(7 downto 4) = x"8"
+                      or (la_op(7 downto 4) = x"1" and flag_n = '0') or (la_op(7 downto 4) = x"3" and flag_n = '1')
+                      or (la_op(7 downto 4) = x"5" and flag_v = '0') or (la_op(7 downto 4) = x"7" and flag_v = '1')
+                      or (la_op(7 downto 4) = x"9" and flag_c = '0') or (la_op(7 downto 4) = x"B" and flag_c = '1')
+                      or (la_op(7 downto 4) = x"D" and flag_z = '0') or (la_op(7 downto 4) = x"F" and flag_z = '1') then
+                      la_done := '0';
+                      pc_inc := '0';
+                      if la_cls = "010" then
+                        reg_pc <= la_pc + 2 + to_integer(la_b1(7)&la_b1(7)&la_b1(7)&la_b1(7)&la_b1(7)&la_b1(7)&la_b1(7)&la_b1(7)&la_b1);
+                      else
+                        reg_pc <= la_pc + 2 + to_integer(la_b2 & la_b1);
+                      end if;
+                      state <= normal_fetch_state;
+                    end if;
+                  when others =>
+                    -- JMP $nnnn: PC is the target, whose opcode is being read
+                    null;
+                end case;
+                if la_done = '1' then
+                  -- the next instruction is decoded next, unless something InstructionFetch takes
+                  -- (a hypervisor trap) is pending or the monitor holds the CPU
+                  if fast_fetch_state = InstructionDecode and not (hyper_trap_pending = '1' and hypervisor_mode = '0') then
+                    pc_inc := '1';
+                    la_go := '1';
+                  else
+                    pc_inc := '0';
+                    state <= normal_fetch_state;
+                  end if;
+                end if;
+              end if;
+              else
               -- (stage 15) no guess unless this is a branch the table has; the last record is done
               bt_pred <= '0';
               bt_we <= '0';
@@ -7402,6 +7638,9 @@ begin
                     pc_inc := '0';
                   else
                     report "monitor_instruction_strobe assert (4510 single cycle instruction)";
+                    if fast_fetch_state = InstructionDecode then
+                      la_go := '1';
+                    end if;
                   end if;
                   monitor_instruction_strobe <= '1';
                 end if;
@@ -7494,6 +7733,7 @@ begin
                   when others => null;
                 end case;
               end if;
+              end if;   -- (stage 20) la
             when InstructionDecode6502 =>
                                         -- Show previous instruction
               disassemble_last_instruction;
@@ -7784,6 +8024,7 @@ begin
                         end case;
                         if fast_fetch_state = InstructionDecode then
                           pc_inc := '1';
+                          la_go := '1';
                         else
                           pc_inc := '0';
                         end if;
@@ -7853,7 +8094,7 @@ begin
                       and not (hyper_trap_pending = '1' and hypervisor_mode='0') then
                       report "monitor_instruction_strobe assert (8-bit branch taken, branch target table)";
                       state <= fast_fetch_state;
-                      if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
+                      if fast_fetch_state = InstructionDecode then pc_inc := '1'; la_go := '1'; end if;
                     else
                       report "monitor_instruction_strobe assert (8-bit branch taken, table missed)";
                       pc_inc := '0';
@@ -7871,7 +8112,7 @@ begin
                     report "monitor_instruction_strobe assert (8-bit branch not taken)";
                     monitor_instruction_strobe <= '1';
                     state <= fast_fetch_state;
-                    if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
+                    if fast_fetch_state = InstructionDecode then pc_inc := '1'; la_go := '1'; end if;
                   elsif fastcpu_on = '1' then
                     -- taken, at 40.5 MHz (fastcpu): the new PC now, as Cycle3 would
                     -- form it (Cycle3's BRCOST charge is 0 at this speed): 3 cycles, not 4
@@ -7996,6 +8237,7 @@ begin
                         end case;
                         if fast_fetch_state = InstructionDecode then
                           pc_inc := '1';
+                          la_go := '1';
                         else
                           pc_inc := '0';
                         end if;
@@ -8084,6 +8326,7 @@ begin
                         end case;
                         if fast_fetch_state = InstructionDecode then
                           pc_inc := '1';
+                          la_go := '1';
                         else
                           pc_inc := '0';
                         end if;
@@ -8486,7 +8729,7 @@ begin
                       report "monitor_instruction_strobe assert (8-bit branch not taken)";
                       monitor_instruction_strobe <= '1';
                       state <= fast_fetch_state;
-                      if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
+                      if fast_fetch_state = InstructionDecode then pc_inc := '1'; la_go := '1'; end if;
                     end if;
                   when M_rrrr =>
                     last_byte3 <= memory_read_value;
@@ -9398,6 +9641,18 @@ begin
                   monitor_instruction_strobe <= '1';
                   report "Fast dispatch for next instruction by order of microcode";
                   state <= fast_fetch_state;
+                  -- (stage 20) the lookahead hook, when nothing later here changes the next state
+                  -- or PC and nothing is written
+                  if fast_fetch_state = InstructionDecode and reg_microcode.mcIncPC = '1'
+                    and reg_microcode.mcDecPC = '0' and reg_microcode.mcBRK = '0'
+                    and reg_microcode.mcJump = '0' and reg_microcode.mcPop = '0'
+                    and reg_microcode.mcDelayedWrite = '0' and reg_microcode.mcWordOp = '0'
+                    and reg_microcode.mcWriteMem = '0' and reg_microcode.mcMap = '0'
+                    and zpc_rmwhit = '0' and spc_pushfast = '0'
+                    and reg_instruction /= I_PHA and reg_instruction /= I_PHP and reg_instruction /= I_PHX
+                    and reg_instruction /= I_PHY and reg_instruction /= I_PHZ then
+                    la_go := '1';
+                  end if;
                 else
                                         -- (this gets overriden below for RMW and other instruction types)
                   state <= normal_fetch_state;
@@ -9731,6 +9986,7 @@ begin
                 -- (stage 12) the memory access process reads at PC (the next opcode) now: decode
                 -- it next, as RTS3 does
                 pc_inc := '1';
+                la_go := '1';
                 state <= InstructionDecode;
               end if;
             when others =>
@@ -9769,6 +10025,22 @@ begin
         if pc_dec = '1' then
           report "Decrementing PC to $" & to_hstring(reg_pc-1) severity note;
           reg_pc <= reg_pc - 1;
+        end if;
+        -- (stage 20) the lookahead hook: InstructionDecode is next with the opcode read at PC now,
+        -- and the cache has that instruction: PC steps over it (to a JMP's target), so that
+        -- InstructionDecode's own read is the opcode after it, and InstructionDecode runs it from
+        -- these registers
+        if la_go = '1' and pc_inc = '1' and pc_dec = '0' and la_hit = '1' then
+          report "LOOKAHEAD: $" & to_hstring(reg_pc) & " op $" & to_hstring(lac_e0(7 downto 0))
+            & ", PC to $" & to_hstring(la_next);
+          reg_pc <= la_next;
+          la <= '1';
+          la_pc <= reg_pc;
+          la_op <= lac_e0(7 downto 0);
+          la_b1 <= lac_e1(7 downto 0);
+          la_b2 <= lac_e2(7 downto 0);
+          la_cls <= la_cls_c;
+          la_page <= la_hp_comb;
         end if;
         if dec_sp = '1' then
           reg_sp <= reg_sp - 1;
@@ -10072,7 +10344,8 @@ begin
            read_source,fastio_addr_next,
            pending_dma_address,dmagic_job_mapped_list,dat_bitplane_bank,
            ocean_cart_mode,ocean_cart_lo_bank,ocean_cart_hi_bank,
-           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata,zpc_fastrmw,zpc_rmwhit,zpc_rmw_result,zpc_fastld
+           zpc_try,zpc_hit,zpc_phit,zpc_whit,zpc_wdec,zpc_rdata,zpc_fastrmw,zpc_rmwhit,zpc_rmw_result,zpc_fastld,
+           la_pc
            )
     variable is_pending_dma_access_lower : std_logic := '1';
     variable memory_access_address : unsigned(27 downto 0) := x"FFFFFFF";
@@ -10093,6 +10366,7 @@ begin
     variable long_address_write_var : unsigned(27 downto 0) := x"FFFFFFF";
     variable zpc_long_var : unsigned(27 downto 0) := x"FFFFFFF";
     variable spc_long_var : unsigned(27 downto 0) := x"FFFFFFF";
+    variable la_long_var : unsigned(27 downto 0) := x"FFFFFFF";
 
     variable temp_addr : unsigned(15 downto 0) := x"0000";
     variable stack_pop : std_logic := '0';
@@ -11364,6 +11638,24 @@ begin
       spc_ok_comb <= '1';
     else
       spc_ok_comb <= '0';
+    end if;
+    -- (stage 20) the lookahead: the chip RAM page PC's page reads from (the hook) and la_pc's
+    -- (InstructionDecode checks it has not changed), with the current mapping
+    la_long_var := resolve_address_to_long(reg_pc(15 downto 8) & x"00", false);
+    la_hp_comb <= la_long_var(19 downto 8);
+    if la_long_var(27 downto 20) = x"00" and to_integer(la_long_var(19 downto 0)) < chipram_size
+      and not (la_long_var(19 downto 12) = x"1F" and la_long_var(11) = '1') then
+      la_hok_comb <= '1';
+    else
+      la_hok_comb <= '0';
+    end if;
+    la_long_var := resolve_address_to_long(la_pc(15 downto 8) & x"00", false);
+    la_dp_comb <= la_long_var(19 downto 8);
+    if la_long_var(27 downto 20) = x"00" and to_integer(la_long_var(19 downto 0)) < chipram_size
+      and not (la_long_var(19 downto 12) = x"1F" and la_long_var(11) = '1') then
+      la_dok_comb <= '1';
+    else
+      la_dok_comb <= '0';
     end if;
     long_address_write <= long_address_write_var;
 
