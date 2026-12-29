@@ -1335,6 +1335,14 @@ architecture Behavioural of gs4510 is
   signal la_ptr : unsigned(15 downto 0);                -- the pointer's target (+Y / +Z)
   signal la_pok : std_logic;                            -- the pointer is in the cache
   signal la_jsr : std_logic := '0';                     -- PushWordLow/High push a JSR's return address
+  -- stage 23: the Q prefix and Q operations
+  signal la_qpend : std_logic;                          -- InstructionDecode runs a folded prefix now
+  signal la_qcap : std_logic := '0';                    -- the lookahead's instruction is a Q operation
+  signal zpc_ram7 : zpc_ram_t := (others => x"00");     -- zero-page cache copies: bytes +2, +3
+  signal zpc_ram8 : zpc_ram_t := (others => x"00");
+  signal la_zdata3 : unsigned(7 downto 0);
+  signal la_zdata4 : unsigned(7 downto 0);
+  signal la_zok4 : std_logic;                           -- the four bytes of a Q operand are in the cache
   -- stage 21: zero page. A fifth copy of the zero-page cache, read at the operand (+X / +Y) in
   -- InstructionDecode
   signal zpc_ram5 : zpc_ram_t := (others => x"00");
@@ -1357,7 +1365,7 @@ architecture Behavioural of gs4510 is
       when x"4C" => return "100";
       when x"05" | x"24" | x"25" | x"45" | x"65" | x"A4" | x"A5" | x"A6" | x"C4" | x"C5" | x"D4" | x"E4" | x"E5" | x"15" | x"34" | x"35" | x"55" | x"75" | x"B4" | x"B5" | x"D5" | x"F5" | x"B6" => return "101";
       when x"64" | x"84" | x"85" | x"86" | x"74" | x"94" | x"95" | x"96" => return "110";
-      when x"0D" | x"2C" | x"2D" | x"4D" | x"6D" | x"AB" | x"AC" | x"AD" | x"AE" | x"CC" | x"CD" | x"DC" | x"EC" | x"ED" | x"1D" | x"3C" | x"3D" | x"5D" | x"7D" | x"BB" | x"BC" | x"BD" | x"DD" | x"FD" | x"19" | x"39" | x"59" | x"79" | x"B9" | x"BE" | x"D9" | x"F9" | x"8C" | x"8D" | x"8E" | x"9C" | x"8B" | x"9D" | x"9E" | x"99" | x"9B" | x"0C" | x"0E" | x"1C" | x"2E" | x"4E" | x"6E" | x"CE" | x"EE" | x"1E" | x"3E" | x"5E" | x"7E" | x"DE" | x"FE" | x"11" | x"31" | x"51" | x"71" | x"B1" | x"D1" | x"F1" | x"12" | x"32" | x"52" | x"72" | x"B2" | x"D2" | x"F2" | x"91" | x"92" | x"20" => return "111";
+      when x"0D" | x"2C" | x"2D" | x"4D" | x"6D" | x"AB" | x"AC" | x"AD" | x"AE" | x"CC" | x"CD" | x"DC" | x"EC" | x"ED" | x"1D" | x"3C" | x"3D" | x"5D" | x"7D" | x"BB" | x"BC" | x"BD" | x"DD" | x"FD" | x"19" | x"39" | x"59" | x"79" | x"B9" | x"BE" | x"D9" | x"F9" | x"8C" | x"8D" | x"8E" | x"9C" | x"8B" | x"9D" | x"9E" | x"99" | x"9B" | x"0C" | x"0E" | x"1C" | x"2E" | x"4E" | x"6E" | x"CE" | x"EE" | x"1E" | x"3E" | x"5E" | x"7E" | x"DE" | x"FE" | x"11" | x"31" | x"51" | x"71" | x"B1" | x"D1" | x"F1" | x"12" | x"32" | x"52" | x"72" | x"B2" | x"D2" | x"F2" | x"91" | x"92" | x"20" | x"42" => return "111";
       when others => return "000";
     end case;
   end function la_class;
@@ -1371,9 +1379,18 @@ architecture Behavioural of gs4510 is
       when x"11" | x"31" | x"51" | x"71" | x"B1" | x"D1" | x"F1" | x"12" | x"32" | x"52" | x"72" | x"B2" | x"D2" | x"F2" => return "011";
       when x"91" | x"92" => return "100";
       when x"20" => return "101";
+      when x"42" => return "110";
       when others => return "000";
     end case;
   end function la_sub;
+  -- (stage 23) a Q operation the lookahead runs after a folded prefix
+  function la_qcapable(op : unsigned(7 downto 0)) return std_logic is
+  begin
+    case op is
+      when x"A5" | x"65" | x"E5" | x"25" | x"05" | x"45" | x"C5" | x"24" | x"B5" | x"75" | x"F5" | x"35" | x"15" | x"55" | x"D5" | x"34" | x"85" | x"95" | x"AD" | x"6D" | x"ED" | x"2D" | x"0D" | x"4D" | x"CD" | x"2C" | x"8D" | x"EE" | x"CE" | x"0E" | x"4E" | x"2E" | x"6E" => return '1';
+      when others => return '0';
+    end case;
+  end function la_qcapable;
   -- ... and its index register: 0 none, 1 X, 2 Y, 3 Z
   function la_index(op : unsigned(7 downto 0)) return unsigned is
   begin
@@ -1895,6 +1912,7 @@ begin
   la_cls_c <= la_class(lac_e0(7 downto 0));
   la_hit <= '1' when fastcpu_on = '1' and emu6502 = '0' and la_cls_c /= "000"
             and la_nohook = '0' and value32_enabled = '0' and next_is_axyz32_instruction = '0'
+            and (la_qpend = '0' or la_qcapable(lac_e0(7 downto 0)) = '1')
             and flat32_address = '0' and flat32_address_prime = '0'
             and reg_pc(15 downto 12) /= x"D"
             and la_hok_comb = '1' and la_hp_comb(2 downto 0) = reg_pc(10 downto 8)
@@ -1903,7 +1921,11 @@ begin
             and ((la_cls_c(2 downto 1) = "01" and la_cls_c(0) = '0' and reg_pc(7 downto 0) /= x"FF")
                  or (la_cls_c = "001" and reg_pc(7 downto 0) /= x"FF")
                  or ((la_cls_c = "101" or la_cls_c = "110") and reg_pc(7 downto 0) /= x"FF")
-                 or (la_cls_c = "111" and la_3b = '0' and la_pstatic = '1' and reg_pc(7 downto 0) /= x"FF")
+                 or (la_cls_c = "111" and (la_sub_c = "011" or la_sub_c = "100") and la_pstatic = '1'
+                     and reg_pc(7 downto 0) /= x"FF")
+                 or (la_cls_c = "111" and la_sub_c = "110" and reg_pc(7 downto 1) /= "1111111"
+                     and lac_e1(7 downto 0) = x"42"
+                     and lac_e2(17) = '1' and lac_e2(16 downto 8) = la_hp_comb(11 downto 3) and lac_e2(7 downto 0) /= x"42")
                  or (la_cls_c = "111" and la_3b = '1' and reg_pc(7 downto 1) /= "1111111"
                      and lac_e2(17) = '1' and lac_e2(16 downto 8) = la_hp_comb(11 downto 3))
                  or ((la_cls_c = "011" or la_cls_c = "100") and reg_pc(7 downto 1) /= "1111111"
@@ -1926,7 +1948,18 @@ begin
   la_abs <= (la_b2 & la_b1) + reg_x when la_idx = "01" else
             (la_b2 & la_b1) + reg_y when la_idx = "10" else
             (la_b2 & la_b1);
-  la_zdata2 <= zpc_ram6(to_integer(la_b1 + 1));
+  la_zdata2 <= zpc_ram6(to_integer(la_zaddr + 1));    -- (stage 23: at la_zaddr + 1, la_b1 + 1 for pointers)
+  -- (stage 23) a folded prefix in InstructionDecode now: the hook may take only a Q operation; and
+  -- that operand's four bytes, as stage 17's Cycle2 takes them
+  la_qpend <= '1' when state = InstructionDecode and la = '1' and la_cls = "111" and la_sb = "110" else '0';
+  la_zdata3 <= zpc_ram7(to_integer(la_zaddr + 2));
+  la_zdata4 <= zpc_ram8(to_integer(la_zaddr + 3));
+  la_zok4 <= '1' when la_zusable = '1' and la_zaddr <= x"FC"
+                      and zpc_valid(to_integer(la_zaddr)) = '1' and zpc_valid(to_integer(la_zaddr + 1)) = '1'
+                      and zpc_valid(to_integer(la_zaddr + 2)) = '1' and zpc_valid(to_integer(la_zaddr + 3)) = '1'
+                      and not (zpc_sw = '1' and zpc_sa / 256 = zpc_page
+                               and (to_unsigned(zpc_sa mod 256, 8) - la_zaddr) < to_unsigned(4, 8))
+             else '0';
   la_ptr <= (la_zdata2 & la_zdata) + reg_y when la_idx = "10" else
             (la_zdata2 & la_zdata) + reg_z;
   la_pok <= '1' when la_zusable = '1' and la_b1 /= x"FF" and (la_idx /= "11" or absolute32_addressing_enabled = '0')
@@ -1940,7 +1973,7 @@ begin
   la_abort <= '1' when (zpc_sw = '1' and to_unsigned(zpc_sa / 256, 12) = la_page
                         and (to_unsigned(zpc_sa mod 256, 8) - la_pc(7 downto 0)) < to_unsigned(3, 8))
                        or la_dok_comb = '0' or la_dp_comb /= la_page
-                       or next_is_axyz32_instruction = '1'
+                       or (next_is_axyz32_instruction = '1' and la_qcap = '0')
                        or (la_cls = "100" and flat32_address = '1' and flat32_enabled = '1')
               else '0';
   -- (stage 21) the zero-page operand: its address, and the zero-page cache's byte there
@@ -1968,6 +2001,7 @@ begin
                         or (state = MicrocodeInterpret and reg_microcode.mcWriteMem = '1')
                         or state = PushWordLow
                         or (state = WriteCommit and abs_rmwfast = '1')
+                        or (state = StoreTarget32 and axyz_phase = 0)
                         or (state = MicrocodeInterpret and (zpc_rmwhit = '1' or zpc_whit = '1'))
                         or (state = MicrocodeInterpret and (reg_instruction = I_PHA or reg_instruction = I_PHP
                                                             or reg_instruction = I_PHX or reg_instruction = I_PHY
@@ -2092,6 +2126,8 @@ begin
         zpc_ram(wa) <= zpc_sd;
         zpc_ram5(wa) <= zpc_sd;
         zpc_ram6(wa) <= zpc_sd;
+        zpc_ram7(wa) <= zpc_sd;
+        zpc_ram8(wa) <= zpc_sd;
         zpc_ram2(wa) <= zpc_sd;
         zpc_ram3(wa) <= zpc_sd;
         zpc_ram4(wa) <= zpc_sd;
@@ -2102,6 +2138,8 @@ begin
         zpc_ram(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram5(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram6(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram7(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram8(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram2(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram3(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram4(to_integer(zpc_fill_addr)) <= zpc_fill_data;
@@ -7408,6 +7446,12 @@ begin
                 reg_pc <= la_pc;
                 state <= InstructionFetch;
                 la_nohook <= '1';
+                if la_qcap = '1' then
+                  -- (stage 23) a Q operation: from its prefix, two bytes before
+                  reg_pc <= la_pc - 2;
+                  value32_enabled <= '0';
+                  next_is_axyz32_instruction <= '0';
+                end if;
               elsif (hypervisor_mode='0') and (no_interrupt = '0')
                 and ((irq_pending='1' and flag_i='0') or nmi_pending='1')
                 and (monitor_irq_inhibit = '0') then
@@ -7434,7 +7478,9 @@ begin
                 flat32_address <= '0';
                 flat32_address_prime <= '0';
                 value32_enabled <= '0';
-                next_is_axyz32_instruction <= '0';
+                if la_qcap = '0' then
+                  next_is_axyz32_instruction <= '0';
+                end if;
                 no_interrupt <= '0';
                 is_rmw <= '0';
                 is_load <= '0';
@@ -7492,7 +7538,20 @@ begin
                     -- SBC as MicrocodeInterpret, decimal mode too); or its read next (LoadTarget,
                     -- then MicrocodeInterpret fills the cache), PC already at the next opcode
                     is_load <= '1';
-                    if la_zok = '1' then
+                    if la_qcap = '1' then
+                      -- (stage 23) a Q operation: its four bytes from the cache to Execute32 (as stage
+                      -- 17's Cycle2), or LoadTarget then LoadTarget32 reads them
+                      la_done := '0';
+                      pc_inc := '0';
+                      reg_addr <= reg_b & la_zaddr;
+                      if la_zok4 = '1' then
+                        reg_val32 <= la_zdata4 & la_zdata3 & la_zdata2 & la_zdata;
+                        next_is_axyz32_instruction <= '0';
+                        state <= Execute32;
+                      else
+                        state <= LoadTarget;
+                      end if;
+                    elsif la_zok = '1' then
                       case la_op is
                         when x"A5" | x"B5" => reg_a <= la_zdata; set_nz(la_zdata);
                         when x"A6" | x"B6" => reg_x <= la_zdata; set_nz(la_zdata);
@@ -7572,6 +7631,14 @@ begin
                           state <= InstructionFetch;
                           la_nohook <= '1';
                         end if;
+                      when "110" =>
+                        -- (stage 23) the prefix NEG NEG folded: A twice negated is A (N, Z from it),
+                        -- the next instruction is a Q operation, and no interrupt before it
+                        la_done := '1';
+                        set_nz(reg_a);
+                        value32_enabled <= '0';
+                        next_is_axyz32_instruction <= '1';
+                        no_interrupt <= '1';
                       when others =>
                         -- JSR $nnnn: PC is the target, whose opcode is being read; push the return
                         -- address (the JSR's last byte), high then low, then decode that opcode
@@ -7588,7 +7655,9 @@ begin
                 if la_done = '1' then
                   -- the next instruction is decoded next, unless something InstructionFetch takes
                   -- (a hypervisor trap) is pending or the monitor holds the CPU
-                  if fast_fetch_state = InstructionDecode and not (hyper_trap_pending = '1' and hypervisor_mode = '0') then
+                  if fast_fetch_state = InstructionDecode and (not (hyper_trap_pending = '1' and hypervisor_mode = '0')
+                                                               or (la_cls = "111" and la_sb = "110")) then
+                    -- (a folded prefix goes on to its Q operation, as two NEGs do: no trap between)
                     pc_inc := '1';
                     la_go := '1';
                   else
@@ -9480,6 +9549,9 @@ begin
               end if;
               case reg_instruction is
                 when I_LDA =>
+                  if is_rmw = '0' and fast_fetch_state = InstructionDecode and reg_microcode.mcInstructionFetch = '1' then
+                    la_go := '1';                 -- (stage 23)
+                  end if;
                   reg_a <= reg_val32(7 downto 0);
                   reg_x <= reg_val32(15 downto 8);
                   reg_y <= reg_val32(23 downto 16);
@@ -9609,6 +9681,7 @@ begin
                       -- Go to next instruction by default
                       if fast_fetch_state = InstructionDecode then
                         pc_inc := reg_microcode.mcIncPC;
+                        la_go := reg_microcode.mcInstructionFetch;   -- (stage 23: stage 13's end)
                       else
                         report "not setting pc_inc, because fast_fetch_state /= InstructionDecode";
                         pc_inc := '0';
@@ -9674,6 +9747,7 @@ begin
                 -- Go to next instruction by default
                 if fast_fetch_state = InstructionDecode then
                   pc_inc := reg_microcode.mcIncPC;
+                  la_go := reg_microcode.mcInstructionFetch;   -- (stage 23)
                 else
                   report "not setting pc_inc, because fast_fetch_state /= InstructionDecode";
                   pc_inc := '0';
@@ -9756,6 +9830,9 @@ begin
                 if reg_microcode.mcInstructionFetch='1' then
                   report "Fast dispatch for next instruction by order of microcode";
                   state <= fast_fetch_state;
+                  if fast_fetch_state = InstructionDecode then
+                    la_go := '1';                 -- (stage 23)
+                  end if;
                 elsif axyz_phase = 3 and fast_fetch_state = InstructionDecode
                   and not ((hypervisor_mode='0') and ((irq_pending='1' and flag_i='0') or nmi_pending='1')
                            and (monitor_irq_inhibit='0'))
@@ -10262,6 +10339,7 @@ begin
           la_cls <= la_cls_c;
           la_page <= la_hp_comb;
           la_sb <= la_sub_c;
+          la_qcap <= la_qpend;
           la_idx <= la_index(lac_e0(7 downto 0));
           if lac_e0(7 downto 0) = x"B6" or lac_e0(7 downto 0) = x"96" then
             la_ix <= '0';
