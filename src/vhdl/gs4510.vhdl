@@ -1323,6 +1323,18 @@ architecture Behavioural of gs4510 is
   signal la_cls : unsigned(2 downto 0) := "000";
   signal la_page : unsigned(11 downto 0) := x"000";     -- la_hp_comb at the hook
   signal la_nohook : std_logic := '0';                  -- (stage 21) an abort: the next fetch the old way
+  -- stage 22: absolute, pointers, JSR
+  signal la_sub_c : unsigned(2 downto 0);               -- la_sub of the byte at PC
+  signal la_3b : std_logic;                             -- class 7 with three bytes (absolute, JSR)
+  signal la_pstatic : std_logic;                        -- a pointer the zero-page cache can hold
+  signal la_sb : unsigned(2 downto 0) := "000";         -- la_sub at the hook
+  signal la_idx : unsigned(1 downto 0) := "00";         -- la_index at the hook
+  signal la_abs : unsigned(15 downto 0);                -- the absolute target (+X / +Y)
+  signal zpc_ram6 : zpc_ram_t := (others => x"00");     -- a sixth zero-page cache copy: a pointer's high byte
+  signal la_zdata2 : unsigned(7 downto 0);
+  signal la_ptr : unsigned(15 downto 0);                -- the pointer's target (+Y / +Z)
+  signal la_pok : std_logic;                            -- the pointer is in the cache
+  signal la_jsr : std_logic := '0';                     -- PushWordLow/High push a JSR's return address
   -- stage 21: zero page. A fifth copy of the zero-page cache, read at the operand (+X / +Y) in
   -- InstructionDecode
   signal zpc_ram5 : zpc_ram_t := (others => x"00");
@@ -1345,9 +1357,33 @@ architecture Behavioural of gs4510 is
       when x"4C" => return "100";
       when x"05" | x"24" | x"25" | x"45" | x"65" | x"A4" | x"A5" | x"A6" | x"C4" | x"C5" | x"D4" | x"E4" | x"E5" | x"15" | x"34" | x"35" | x"55" | x"75" | x"B4" | x"B5" | x"D5" | x"F5" | x"B6" => return "101";
       when x"64" | x"84" | x"85" | x"86" | x"74" | x"94" | x"95" | x"96" => return "110";
+      when x"0D" | x"2C" | x"2D" | x"4D" | x"6D" | x"AB" | x"AC" | x"AD" | x"AE" | x"CC" | x"CD" | x"DC" | x"EC" | x"ED" | x"1D" | x"3C" | x"3D" | x"5D" | x"7D" | x"BB" | x"BC" | x"BD" | x"DD" | x"FD" | x"19" | x"39" | x"59" | x"79" | x"B9" | x"BE" | x"D9" | x"F9" | x"8C" | x"8D" | x"8E" | x"9C" | x"8B" | x"9D" | x"9E" | x"99" | x"9B" | x"0C" | x"0E" | x"1C" | x"2E" | x"4E" | x"6E" | x"CE" | x"EE" | x"1E" | x"3E" | x"5E" | x"7E" | x"DE" | x"FE" | x"11" | x"31" | x"51" | x"71" | x"B1" | x"D1" | x"F1" | x"12" | x"32" | x"52" | x"72" | x"B2" | x"D2" | x"F2" | x"91" | x"92" | x"20" => return "111";
       when others => return "000";
     end case;
   end function la_class;
+  -- (stage 22) class 7's: 0 absolute load, 1 absolute store, 2 absolute read-modify-write, 3 ($nn),Y /
+  -- ($nn),Z load, 4 store, 5 JSR $nnnn
+  function la_sub(op : unsigned(7 downto 0)) return unsigned is
+  begin
+    case op is
+      when x"8C" | x"8D" | x"8E" | x"9C" | x"8B" | x"9D" | x"9E" | x"99" | x"9B" => return "001";
+      when x"0C" | x"0E" | x"1C" | x"2E" | x"4E" | x"6E" | x"CE" | x"EE" | x"1E" | x"3E" | x"5E" | x"7E" | x"DE" | x"FE" => return "010";
+      when x"11" | x"31" | x"51" | x"71" | x"B1" | x"D1" | x"F1" | x"12" | x"32" | x"52" | x"72" | x"B2" | x"D2" | x"F2" => return "011";
+      when x"91" | x"92" => return "100";
+      when x"20" => return "101";
+      when others => return "000";
+    end case;
+  end function la_sub;
+  -- ... and its index register: 0 none, 1 X, 2 Y, 3 Z
+  function la_index(op : unsigned(7 downto 0)) return unsigned is
+  begin
+    case op is
+      when x"1D" | x"3C" | x"3D" | x"5D" | x"7D" | x"BB" | x"BC" | x"BD" | x"DD" | x"FD" | x"8B" | x"9D" | x"9E" | x"1E" | x"3E" | x"5E" | x"7E" | x"DE" | x"FE" => return "01";
+      when x"19" | x"39" | x"59" | x"79" | x"B9" | x"BE" | x"D9" | x"F9" | x"99" | x"9B" | x"11" | x"31" | x"51" | x"71" | x"B1" | x"D1" | x"F1" | x"91" => return "10";
+      when x"12" | x"32" | x"52" | x"72" | x"B2" | x"D2" | x"F2" | x"92" => return "11";
+      when others => return "00";
+    end case;
+  end function la_index;
   -- stage 18: STQ / a Q read-modify-write ends on its last write
   signal q18_pfast : std_logic := '0';                  -- [$nn],Z: Cycle2 had the pointer from the cache
   signal q18_win : unsigned(7 downto 0);                -- next opcode - target, low 8 bits
@@ -1867,14 +1903,37 @@ begin
             and ((la_cls_c(2 downto 1) = "01" and la_cls_c(0) = '0' and reg_pc(7 downto 0) /= x"FF")
                  or (la_cls_c = "001" and reg_pc(7 downto 0) /= x"FF")
                  or ((la_cls_c = "101" or la_cls_c = "110") and reg_pc(7 downto 0) /= x"FF")
+                 or (la_cls_c = "111" and la_3b = '0' and la_pstatic = '1' and reg_pc(7 downto 0) /= x"FF")
+                 or (la_cls_c = "111" and la_3b = '1' and reg_pc(7 downto 1) /= "1111111"
+                     and lac_e2(17) = '1' and lac_e2(16 downto 8) = la_hp_comb(11 downto 3))
                  or ((la_cls_c = "011" or la_cls_c = "100") and reg_pc(7 downto 1) /= "1111111"
                      and lac_e2(17) = '1' and lac_e2(16 downto 8) = la_hp_comb(11 downto 3)))
             and not (zpc_sw = '1' and to_unsigned(zpc_sa / 256, 12) = la_hp_comb
                      and (to_unsigned(zpc_sa mod 256, 8) - reg_pc(7 downto 0)) < to_unsigned(3, 8))
             else '0';
-  la_next <= lac_e2(7 downto 0) & lac_e1(7 downto 0) when la_cls_c = "100" else
-             reg_pc + 3 when la_cls_c = "011" else
+  la_next <= lac_e2(7 downto 0) & lac_e1(7 downto 0) when la_cls_c = "100" or (la_cls_c = "111" and la_sub_c = "101") else
+             reg_pc + 3 when la_cls_c = "011" or (la_cls_c = "111" and la_3b = '1') else
              reg_pc + 2;
+  -- (stage 22) class 7: absolute and JSR take three bytes; a pointer only in a base page the zero-page
+  -- cache serves, not at $FF (its high byte comes from the next page), not the CPU port
+  la_sub_c <= la_sub(lac_e0(7 downto 0));
+  la_3b <= '1' when la_sub_c = "000" or la_sub_c = "001" or la_sub_c = "010" or la_sub_c = "101" else '0';
+  la_pstatic <= '1' when zpc_ok_comb = '1' and lac_e1(7 downto 0) /= x"FF"
+                         and not (reg_b = x"00" and lac_e1(7 downto 1) = "0000000")
+                else '0';
+  -- InstructionDecode: the absolute target, and the pointer from the zero-page cache (la_zaddr is
+  -- the operand itself for these: la_ix and la_iy are 0)
+  la_abs <= (la_b2 & la_b1) + reg_x when la_idx = "01" else
+            (la_b2 & la_b1) + reg_y when la_idx = "10" else
+            (la_b2 & la_b1);
+  la_zdata2 <= zpc_ram6(to_integer(la_b1 + 1));
+  la_ptr <= (la_zdata2 & la_zdata) + reg_y when la_idx = "10" else
+            (la_zdata2 & la_zdata) + reg_z;
+  la_pok <= '1' when la_zusable = '1' and la_b1 /= x"FF" and (la_idx /= "11" or absolute32_addressing_enabled = '0')
+                     and zpc_valid(to_integer(la_b1)) = '1' and zpc_valid(to_integer(la_b1 + 1)) = '1'
+                     and not (zpc_sw = '1' and zpc_sa / 256 = zpc_page
+                              and (zpc_sa mod 256 = to_integer(la_b1) or zpc_sa mod 256 = to_integer(la_b1 + 1)))
+            else '0';
   -- InstructionDecode with the lookahead: what the hook saw may be stale when the write issued in
   -- the hook's cycle (zpc_sw now) reached these bytes, or the page's mapping changed since; and a
   -- Q prefix or a far JMP is the old path's business
@@ -1907,6 +1966,9 @@ begin
                                                 or reg_addressingmode = M_nnrr or reg_addressingmode = M_immnnnn))
                         or (state = MicrocodeInterpret and reg_addressingmode = M_immnn)
                         or (state = MicrocodeInterpret and reg_microcode.mcWriteMem = '1')
+                        or state = PushWordLow
+                        or (state = WriteCommit and abs_rmwfast = '1')
+                        or (state = MicrocodeInterpret and (zpc_rmwhit = '1' or zpc_whit = '1'))
                         or (state = MicrocodeInterpret and (reg_instruction = I_PHA or reg_instruction = I_PHP
                                                             or reg_instruction = I_PHX or reg_instruction = I_PHY
                                                             or reg_instruction = I_PHZ)))
@@ -2029,6 +2091,7 @@ begin
       elsif zpc_sw = '1' and (zpc_sa / 256) = zpc_page then
         zpc_ram(wa) <= zpc_sd;
         zpc_ram5(wa) <= zpc_sd;
+        zpc_ram6(wa) <= zpc_sd;
         zpc_ram2(wa) <= zpc_sd;
         zpc_ram3(wa) <= zpc_sd;
         zpc_ram4(wa) <= zpc_sd;
@@ -2038,6 +2101,7 @@ begin
       elsif zpc_fill_toggle /= zpc_fill_last then
         zpc_ram(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram5(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram6(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram2(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram3(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram4(to_integer(zpc_fill_addr)) <= zpc_fill_data;
@@ -4469,6 +4533,7 @@ begin
     variable pc_inc : std_logic := '0';
     variable la_go : std_logic := '0';     -- (stage 20) InstructionDecode next, the opcode read at PC now
     variable la_done : std_logic := '0';   -- (stage 20) the lookahead's instruction ends in InstructionDecode
+    variable la_eom : std_logic := '0';    -- (stage 22) InstructionDecode runs EOM: ($nn),Z next is [$nn],Z
     variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
     variable zpc_add9 : unsigned(8 downto 0) := (others => '0');   -- (fastcpu) binary ADC/SBC in Cycle2
     variable p32_lo : unsigned(16 downto 0) := (others => '0');     -- (stage 16) [$nn],Z: bytes 0-1 + Z
@@ -5644,6 +5709,7 @@ begin
                                         -- By default we are doing nothing new.
       pc_inc := '0'; pc_dec := '0'; dec_sp := '0';
       la_go := '0';
+      la_eom := '0';
       stack_pop := '0'; stack_push := '0';
 
       memory_access_read := '0';
@@ -6009,7 +6075,8 @@ begin
                                         -- And set PC to the byte following, unless we are held, in which
                                         -- case the increment will happen in InstructionFetch
               if fast_fetch_state = InstructionDecode then
-                reg_pc <= reg_pc+1;
+                pc_inc := '1';                  -- (stage 22, was reg_pc <= reg_pc + 1: the same)
+                la_go := '1';
                 report "Pre-incrementing PC for immediate dispatch" severity note;
               end if;
               state <= fast_fetch_state;
@@ -7469,6 +7536,51 @@ begin
                     pc_inc := '0';
                     reg_addr <= reg_b & la_zaddr;
                     state <= MicrocodeInterpret;
+                  when "111" =>
+                    -- (stage 22) the operands are here: no Cycle2 / Cycle3
+                    la_done := '0';
+                    pc_inc := '0';
+                    case la_sb is
+                      when "000" | "010" =>
+                        -- an absolute load or read-modify-write: its read next, then as before
+                        -- (MicrocodeInterpret; a read-modify-write's write as stage 14's)
+                        reg_addr <= la_abs;
+                        if la_sb = "010" then
+                          is_rmw <= '1';
+                        else
+                          is_load <= '1';
+                        end if;
+                        state <= LoadTarget;
+                      when "001" =>
+                        -- an absolute store: MicrocodeInterpret writes it, and decodes the opcode
+                        -- read now
+                        reg_addr <= la_abs;
+                        state <= MicrocodeInterpret;
+                      when "011" | "100" =>
+                        -- ($nn),Y / ($nn),Z: the pointer from the zero-page cache, or the old way
+                        -- (it fills the cache)
+                        if la_pok = '1' then
+                          reg_addr <= la_ptr;
+                          if la_sb = "011" then
+                            is_load <= '1';
+                            state <= LoadTarget;
+                          else
+                            state <= MicrocodeInterpret;
+                          end if;
+                        else
+                          reg_pc <= la_pc;
+                          state <= InstructionFetch;
+                          la_nohook <= '1';
+                        end if;
+                      when others =>
+                        -- JSR $nnnn: PC is the target, whose opcode is being read; push the return
+                        -- address (the JSR's last byte), high then low, then decode that opcode
+                        temp_addr := la_pc + 2;
+                        reg_t <= temp_addr(15 downto 8);
+                        reg_t_high <= temp_addr(7 downto 0);
+                        la_jsr <= '1';
+                        state <= PushWordLow;
+                    end case;
                   when others =>
                     -- JMP $nnnn: PC is the target, whose opcode is being read
                     null;
@@ -7647,6 +7759,7 @@ begin
                                 flat32_address <= flat32_address_prime;
                   when x"E8" => reg_x <= x_incremented; set_nz(x_incremented); -- INX
                   when x"EA" => map_interrupt_inhibit <= '0'; -- EOM
+                                la_eom := '1';
                                 -- Enable 32-bit pointer for ($nn),Z addressing
                                 -- mode
                                 absolute32_addressing_enabled <= '1';
@@ -7889,6 +8002,7 @@ begin
                                 flat32_address <= flat32_address_prime;
                   when x"E8" => reg_x <= x_incremented; set_nz(x_incremented); -- INX
                   when x"EA" => map_interrupt_inhibit <= '0'; -- EOM
+                                la_eom := '1';
                                                               -- Enable 32-bit pointer for ($nn),Z addressing
                                                               -- mode
                                 absolute32_addressing_enabled <= '1';
@@ -9227,6 +9341,7 @@ begin
                 -- (stage 14) the next opcode, read by MicrocodeInterpret (at PC), is still in
                 -- memory_read_value (a write cycle does not update it): decode it next
                 pc_inc := '1';
+                la_go := '1';
                 state <= InstructionDecode;
               end if;
             when LoadTarget =>
@@ -9648,6 +9763,7 @@ begin
                   -- (stage 18) a Q read-modify-write, and nothing InstructionFetch would take
                   -- (its own test): the next opcode, read in Execute32, is decoded next
                   pc_inc := '1';
+                  la_go := '1';
                   state <= InstructionDecode;
                 else
                   state <= normal_fetch_state;
@@ -9957,6 +10073,7 @@ begin
                 -- writes the result now, and the next opcode (read in Cycle2) is decoded next
                 if fast_fetch_state = InstructionDecode then
                   pc_inc := '1';
+                  la_go := '1';
                 else
                   pc_inc := '0';
                 end if;
@@ -10036,6 +10153,18 @@ begin
               report "monitor_instruction_strobe assert (PushWordHigh)";
               monitor_instruction_strobe <= '1';
               state <= normal_fetch_state;
+              if la_jsr = '1' then
+                -- (stage 22) the lookahead's JSR: the target's opcode, read in InstructionDecode, is
+                -- still in memory_read_value; decode it, PC at it (the hook too: the stack not I/O)
+                la_jsr <= '0';
+                if fast_fetch_state = InstructionDecode and not (hyper_trap_pending = '1' and hypervisor_mode = '0') then
+                  pc_inc := '1';
+                  state <= InstructionDecode;
+                  if reg_sph(7 downto 4) /= x"D" and reg_sph /= x"00" then
+                    la_go := '1';
+                  end if;
+                end if;
+              end if;
             when WordOpWriteLow =>
               reg_addr <= reg_addr + 1;
               state <= WordOpWriteHigh;
@@ -10048,6 +10177,7 @@ begin
                 zpc_wfast <= '0';
                 if fast_fetch_state = InstructionDecode then
                   pc_inc := '1';
+                  la_go := '1';
                 end if;
                 state <= fast_fetch_state;
               end if;
@@ -10119,7 +10249,8 @@ begin
         -- and the cache has that instruction: PC steps over it (to a JMP's target), so that
         -- InstructionDecode's own read is the opcode after it, and InstructionDecode runs it from
         -- these registers
-        if la_go = '1' and pc_inc = '1' and pc_dec = '0' and la_hit = '1' then
+        if la_go = '1' and pc_inc = '1' and pc_dec = '0' and la_hit = '1'
+          and not (la_eom = '1' and la_cls_c = "111" and lac_e0(4 downto 0) = "10010") then
           report "LOOKAHEAD: $" & to_hstring(reg_pc) & " op $" & to_hstring(lac_e0(7 downto 0))
             & ", PC to $" & to_hstring(la_next);
           reg_pc <= la_next;
@@ -10130,6 +10261,8 @@ begin
           la_b2 <= lac_e2(7 downto 0);
           la_cls <= la_cls_c;
           la_page <= la_hp_comb;
+          la_sb <= la_sub_c;
+          la_idx <= la_index(lac_e0(7 downto 0));
           if lac_e0(7 downto 0) = x"B6" or lac_e0(7 downto 0) = x"96" then
             la_ix <= '0';
             la_iy <= '1';
