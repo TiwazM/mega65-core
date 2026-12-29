@@ -1184,6 +1184,8 @@ begin
       -- to map or not, and we also need to be able to set the VIC-III
       -- IO mode.
       cpu_hypervisor_mode => cpu_hypervisor_mode,
+      -- HWERRATA:2: the 45GS02's fast 40.5 MHz paths (gs4510.vhdl)
+      hw_errata_level => hw_errata_level,
       iomode_set => iomode_set,
       iomode_set_toggle => iomode_set_toggle,
 

@@ -64,6 +64,8 @@ entity gs4510 is
 
     hyper_trap : in std_logic;
     cpu_hypervisor_mode : out std_logic := '0';
+    -- HWERRATA:2 (stage 19): the fast 40.5 MHz paths are on from errata level 2 ($D08F)
+    hw_errata_level : in unsigned(7 downto 0) := x"00";
     privileged_access : out std_logic := '0';
     matrix_trap_in : in std_logic;
     eth_load_enable : in std_logic;
@@ -1288,6 +1290,9 @@ architecture Behavioural of gs4510 is
   signal zpc_rdata2 : unsigned(7 downto 0) := x"00";
   signal zpc_rvalid2 : std_logic := '0';
   signal zpc_ptry : std_logic := '0';                   -- Cycle3 follows a pointer lookup
+  -- stage 19: HWERRATA:2
+  signal fastcpu_errata : std_logic := '0';             -- errata level 2 or more (registered)
+  signal fastcpu_on : std_logic;                        -- 40.5 MHz and that: the fast paths run
   -- stage 18: STQ / a Q read-modify-write ends on its last write
   signal q18_pfast : std_logic := '0';                  -- [$nn],Z: Cycle2 had the pointer from the cache
   signal q18_win : unsigned(7 downto 0);                -- next opcode - target, low 8 bits
@@ -1769,7 +1774,7 @@ begin
   zpc_hit <= zpc_try and zpc_rvalid;
   -- A load on $nn / $nn,X / $nn,Y at 40.5 MHz, not a Q operation (registers only: Cycle2's
   -- memory access depends on it), and the cache looked up by the operand as it arrives
-  zpc_fastld <= '1' when cpuspeed_internal = x"40" and next_is_axyz32_instruction = '0'
+  zpc_fastld <= '1' when fastcpu_on = '1' and next_is_axyz32_instruction = '0'
                 and (reg_addressingmode = M_nn or reg_addressingmode = M_nnX or reg_addressingmode = M_nnY)
                 and (reg_instruction = I_LDA or reg_instruction = I_LDX or reg_instruction = I_LDY
                      or reg_instruction = I_LDZ or reg_instruction = I_AND or reg_instruction = I_ORA
@@ -1784,12 +1789,15 @@ begin
   zpc_now_valid3 <= zpc_valid(to_integer(zpc_raddr + 2));
   zpc_now_data4 <= zpc_ram4(to_integer(zpc_raddr + 3));
   zpc_now_valid4 <= zpc_valid(to_integer(zpc_raddr + 3));
+  -- (stage 19) HWERRATA:2: every fast path, and the caches they keep, only at 40.5 MHz and
+  -- from errata level 2; below that the caches are emptied every cycle, as below 40.5 MHz
+  fastcpu_on <= '1' when cpuspeed_internal = x"40" and fastcpu_errata = '1' else '0';
   -- (stage 18) the next opcode was read before the writes (Cycle2 / Cycle3 for STQ, Execute32
   -- for a read-modify-write), and none of the four writes can change what that read saw or
   -- what InstructionFetch would do: not onto the opcode's byte (low 8 bits: MAP moves memory
   -- in 256-byte steps, so they are the same in every view), not I/O, not the CPU port
   q18_win <= reg_pc(7 downto 0) - reg_addr(7 downto 0);
-  q18_ok <= '1' when cpuspeed_internal = x"40"
+  q18_ok <= '1' when fastcpu_on = '1'
                  and q18_win > to_unsigned(3, 8)
                  and reg_addr(15 downto 2) /= "00000000000000" and reg_addr(15 downto 2) /= "11111111111111"
                  and ((absolute32_addressing_enabled = '0' and reg_addr(15 downto 12) /= x"D"
@@ -1805,7 +1813,7 @@ begin
   -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
   -- not the page of the next opcode: Cycle2 reads that opcode instead of idling. From
   -- registers only (Cycle2's memory access depends on it).
-  zpc_fastrmw <= '1' when cpuspeed_internal = x"40" and next_is_axyz32_instruction = '0'
+  zpc_fastrmw <= '1' when fastcpu_on = '1' and next_is_axyz32_instruction = '0'
                  and (reg_addressingmode = M_nn or reg_addressingmode = M_nnX)
                  and reg_b /= reg_pc(15 downto 8)
                  and (reg_instruction = I_ASL or reg_instruction = I_LSR or reg_instruction = I_ROL
@@ -1818,16 +1826,16 @@ begin
   -- with E clear the stack crosses into the next page there, which the cache does not hold
   spc_lo <= spc_ram(to_integer(reg_sp + 1));
   spc_hi <= spc_ram2(to_integer(reg_sp + 2));
-  spc_rtshit <= '1' when cpuspeed_internal = x"40" and reg_addressingmode = M_impl
+  spc_rtshit <= '1' when fastcpu_on = '1' and reg_addressingmode = M_impl
                 and spc_valid(to_integer(reg_sp + 1)) = '1' and spc_valid(to_integer(reg_sp + 2)) = '1'
                 and (flag_e = '1' or reg_sp(7 downto 1) /= "1111111") else '0';
-  spc_pushfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+  spc_pushfast <= '1' when fastcpu_on = '1' and fast_fetch_state = InstructionDecode
                   and next_is_axyz32_instruction = '0'
                   and (reg_instruction = I_PHA or reg_instruction = I_PHP or reg_instruction = I_PHX
                        or reg_instruction = I_PHY or reg_instruction = I_PHZ)
                   and (reg_sph & reg_sp) /= reg_pc - 1 else '0';
   -- (stage 14) from registers only; reg_addr is the target (+X), reg_pc the next opcode's address
-  abs_rmwfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+  abs_rmwfast <= '1' when fastcpu_on = '1' and fast_fetch_state = InstructionDecode
                  and (reg_addressingmode = M_nnnn or reg_addressingmode = M_nnnnX)
                  and absolute32_addressing_enabled = '0' and next_is_axyz32_instruction = '0'
                  and (reg_instruction = I_ASL or reg_instruction = I_LSR or reg_instruction = I_ROL
@@ -1842,11 +1850,11 @@ begin
   bt_roff <= bt_off(to_integer(reg_pc(7 downto 0)));
   bt_knext <= reg_pc + 1;
   bt_target <= reg_pc + 1 + to_integer(bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff(7)&bt_roff);
-  bt_hit <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+  bt_hit <= '1' when fastcpu_on = '1' and fast_fetch_state = InstructionDecode
             and bt_valid(to_integer(reg_pc(7 downto 0))) = '1' and bt_rtag = reg_pc(15 downto 8)
             and bt_target(15 downto 12) = bt_knext(15 downto 12) and bt_target(15 downto 12) /= x"D"
             else '0';
-  spc_popfast <= '1' when cpuspeed_internal = x"40" and fast_fetch_state = InstructionDecode
+  spc_popfast <= '1' when fastcpu_on = '1' and fast_fetch_state = InstructionDecode
                  and (reg_instruction = I_PLA or reg_instruction = I_PLX or reg_instruction = I_PLY
                       or reg_instruction = I_PLZ) else '0';
   -- the byte MicrocodeInterpret computes into reg_t for these
@@ -1896,7 +1904,7 @@ begin
       -- emptied on the first cycle of every ZP-cache flush (the old cache's
       -- flush then runs on for 1024 cycles; this one needs only the one)
       if (cache_flushing = '1' and cache_flush_counter = 0) or zpc_ok_comb = '0' or zpc_page_comb /= zpc_page
-        or cpuspeed_internal /= x"40" then
+        or fastcpu_on = '0' then
         zpc_valid <= (others => '0');
       elsif zpc_sw = '1' and (zpc_sa / 256) = zpc_page then
         zpc_ram(wa) <= zpc_sd;
@@ -1916,10 +1924,16 @@ begin
         end if;
       end if;
       zpc_fill_last <= zpc_fill_toggle;
+      -- (stage 19) HWERRATA:2, registered here (the level is a register in sdcardio)
+      if hw_errata_level >= to_unsigned(2, 8) then
+        fastcpu_errata <= '1';
+      else
+        fastcpu_errata <= '0';
+      end if;
       -- (stage 12) the stack-page cache: no fills, a JSR's (or any) pushes write it
       spc_page <= spc_page_comb;
       if (cache_flushing = '1' and cache_flush_counter = 0) or spc_ok_comb = '0' or spc_page_comb /= spc_page
-        or cpuspeed_internal /= x"40" then
+        or fastcpu_on = '0' then
         spc_valid <= (others => '0');
       elsif zpc_sw = '1' and (zpc_sa / 256) = spc_page then
         spc_ram(wa) <= zpc_sd;
@@ -1927,7 +1941,7 @@ begin
         spc_valid(wa) <= '1';
       end if;
       -- (stage 15) the branch target table: what a taken branch's Cycle2 recorded
-      if cpuspeed_internal /= x"40" then
+      if fastcpu_on = '0' then
         bt_valid <= (others => '0');
       elsif bt_we = '1' then
         bt_tag(to_integer(bt_k(7 downto 0))) <= bt_k(15 downto 8);
@@ -7784,7 +7798,7 @@ begin
                       end if;
                     else
                       state <= LoadTarget;
-                      if next_is_axyz32_instruction = '1' and cpuspeed_internal = x"40"
+                      if next_is_axyz32_instruction = '1' and fastcpu_on = '1'
                         and temp_addr(7 downto 0) <= x"FC" and temp_addr(15 downto 1) /= "000000000000000"
                         and zpc_now_valid = '1' and zpc_now_valid2 = '1'
                         and zpc_now_valid3 = '1' and zpc_now_valid4 = '1'
@@ -7858,7 +7872,7 @@ begin
                     monitor_instruction_strobe <= '1';
                     state <= fast_fetch_state;
                     if fast_fetch_state = InstructionDecode then pc_inc := '1'; end if;
-                  elsif cpuspeed_internal = x"40" then
+                  elsif fastcpu_on = '1' then
                     -- taken, at 40.5 MHz (fastcpu): the new PC now, as Cycle3 would
                     -- form it (Cycle3's BRCOST charge is 0 at this speed): 3 cycles, not 4
                     temp_addr := reg_pc +
@@ -7899,7 +7913,7 @@ begin
                       zpc_ptry <= '1';
                     end if;
                   elsif reg_addressingmode = M_InnZ and absolute32_addressing_enabled = '1'
-                    and cpuspeed_internal = x"40"
+                    and fastcpu_on = '1'
                     and memory_read_value <= x"FC"
                     and not (reg_b = x"00" and memory_read_value(7 downto 1) = "0000000")
                     and zpc_now_valid = '1' and zpc_now_valid2 = '1'
@@ -7996,7 +8010,7 @@ begin
                       end if;
                     else
                       state <= LoadTarget;
-                      if next_is_axyz32_instruction = '1' and cpuspeed_internal = x"40"
+                      if next_is_axyz32_instruction = '1' and fastcpu_on = '1'
                         and temp_addr(7 downto 0) <= x"FC" and temp_addr(15 downto 1) /= "000000000000000"
                         and zpc_now_valid = '1' and zpc_now_valid2 = '1'
                         and zpc_now_valid3 = '1' and zpc_now_valid4 = '1'
@@ -8084,7 +8098,7 @@ begin
                       end if;
                     else
                       state <= LoadTarget;
-                      if next_is_axyz32_instruction = '1' and cpuspeed_internal = x"40"
+                      if next_is_axyz32_instruction = '1' and fastcpu_on = '1'
                         and temp_addr(7 downto 0) <= x"FC" and temp_addr(15 downto 1) /= "000000000000000"
                         and zpc_now_valid = '1' and zpc_now_valid2 = '1'
                         and zpc_now_valid3 = '1' and zpc_now_valid4 = '1'
@@ -8364,7 +8378,7 @@ begin
                     if reg_instruction = I_JSR or reg_instruction = I_BSR then
                       dec_sp := '1';
                       state <= CallSubroutine;
-                    elsif reg_instruction = I_JMP and cpuspeed_internal = x"40" then
+                    elsif reg_instruction = I_JMP and fastcpu_on = '1' then
                       -- (stage 11) JMP $nnnn at 40.5 MHz: the new PC now, as MicrocodeInterpret's
                       -- mcJump would set it a cycle later, and what MicrocodeInterpret does besides
                       -- for JMP (the 32-bit pointer flag reset, the monitor strobe): 4 cycles, not 5
@@ -9101,7 +9115,7 @@ begin
                   monitor_instruction_strobe <= '1';
                   state <= normal_fetch_state;
               end case;
-              if cpuspeed_internal = x"40" then
+              if fastcpu_on = '1' then
                 -- (stage 13) Commit32's work now, on the value Execute32 computes (the same
                 -- expressions, into a variable): flags, registers or reg_val32, PC, next state
                 q32_v33 := reg_val33;     -- (bit 32 kept where a branch sets only 31..0, as before)
