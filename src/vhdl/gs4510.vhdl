@@ -1288,6 +1288,10 @@ architecture Behavioural of gs4510 is
   signal zpc_rdata2 : unsigned(7 downto 0) := x"00";
   signal zpc_rvalid2 : std_logic := '0';
   signal zpc_ptry : std_logic := '0';                   -- Cycle3 follows a pointer lookup
+  -- stage 18: STQ / a Q read-modify-write ends on its last write
+  signal q18_pfast : std_logic := '0';                  -- [$nn],Z: Cycle2 had the pointer from the cache
+  signal q18_win : unsigned(7 downto 0);                -- next opcode - target, low 8 bits
+  signal q18_ok : std_logic;                            -- StoreTarget32 may end at phase 3
   signal zpc_phit : std_logic;
   signal zpc_pfill : std_logic := '0';                  -- the pointer missed: its fetch fills the cache
   -- INW/DEW $nn with both bytes in the cache: MicrocodeInterpret writes the low byte
@@ -1780,6 +1784,22 @@ begin
   zpc_now_valid3 <= zpc_valid(to_integer(zpc_raddr + 2));
   zpc_now_data4 <= zpc_ram4(to_integer(zpc_raddr + 3));
   zpc_now_valid4 <= zpc_valid(to_integer(zpc_raddr + 3));
+  -- (stage 18) the next opcode was read before the writes (Cycle2 / Cycle3 for STQ, Execute32
+  -- for a read-modify-write), and none of the four writes can change what that read saw or
+  -- what InstructionFetch would do: not onto the opcode's byte (low 8 bits: MAP moves memory
+  -- in 256-byte steps, so they are the same in every view), not I/O, not the CPU port
+  q18_win <= reg_pc(7 downto 0) - reg_addr(7 downto 0);
+  q18_ok <= '1' when cpuspeed_internal = x"40"
+                 and q18_win > to_unsigned(3, 8)
+                 and reg_addr(15 downto 2) /= "00000000000000" and reg_addr(15 downto 2) /= "11111111111111"
+                 and ((absolute32_addressing_enabled = '0' and reg_addr(15 downto 12) /= x"D"
+                       and ((reg_instruction = I_STA and (reg_addressingmode = M_nn or reg_addressingmode = M_nnnn))
+                            or ((reg_instruction = I_INC or reg_instruction = I_DEC or reg_instruction = I_ASL or reg_instruction = I_ASR or reg_instruction = I_LSR or reg_instruction = I_ROL or reg_instruction = I_ROR)
+                                and (reg_addressingmode = M_nn or reg_addressingmode = M_nnX
+                                     or reg_addressingmode = M_nnnn))))
+                      or (absolute32_addressing_enabled = '1' and q18_pfast = '1' and reg_instruction = I_STA
+                          and reg_addressingmode = M_InnZ and reg_addr_msbs <= x"0005"))
+            else '0';
   zpc_phit <= zpc_ptry and zpc_rvalid and zpc_rvalid2;
   zpc_whit <= zpc_try and zpc_wok;
   -- An RMW (or INW/DEW) on $nn / $nn,X at 40.5 MHz, not a Q operation, with the base page
@@ -7134,6 +7154,7 @@ begin
               bt_pred <= '0';
               bt_we <= '0';
               bt_k <= reg_pc;
+              q18_pfast <= '0';
 
               -- Show previous instruction
               disassemble_last_instruction;
@@ -7912,6 +7933,7 @@ begin
                       state <= LoadTarget;
                     else
                       state <= MicrocodeInterpret;
+                      q18_pfast <= '1';
                     end if;
                   else
                     zpc_ptry <= '0';
@@ -9258,7 +9280,9 @@ begin
                 reg_val32(23 downto 0) <= reg_val32(31 downto 8);
                 axyz_phase <= axyz_phase + 1;
               end if;
-              if axyz_phase = 4 then
+              if axyz_phase = 4 or (axyz_phase = 3 and q18_ok = '1') then
+                -- (stage 18: or at phase 3, the last write, when the next opcode was read
+                -- before the writes and they cannot change it: q18_ok)
                 -- reset 32bit addressing for next instruction
                 absolute32_addressing_enabled <= '0';
                 -- Go to next instruction by default
@@ -9274,6 +9298,14 @@ begin
                 if reg_microcode.mcInstructionFetch='1' then
                   report "Fast dispatch for next instruction by order of microcode";
                   state <= fast_fetch_state;
+                elsif axyz_phase = 3 and fast_fetch_state = InstructionDecode
+                  and not ((hypervisor_mode='0') and ((irq_pending='1' and flag_i='0') or nmi_pending='1')
+                           and (monitor_irq_inhibit='0'))
+                  and not (hyper_trap_pending = '1' and hypervisor_mode='0') then
+                  -- (stage 18) a Q read-modify-write, and nothing InstructionFetch would take
+                  -- (its own test): the next opcode, read in Execute32, is decoded next
+                  pc_inc := '1';
+                  state <= InstructionDecode;
                 else
                   state <= normal_fetch_state;
                 end if;
