@@ -1322,9 +1322,20 @@ architecture Behavioural of gs4510 is
   signal la_b2 : unsigned(7 downto 0) := x"00";
   signal la_cls : unsigned(2 downto 0) := "000";
   signal la_page : unsigned(11 downto 0) := x"000";     -- la_hp_comb at the hook
+  signal la_nohook : std_logic := '0';                  -- (stage 21) an abort: the next fetch the old way
+  -- stage 21: zero page. A fifth copy of the zero-page cache, read at the operand (+X / +Y) in
+  -- InstructionDecode
+  signal zpc_ram5 : zpc_ram_t := (others => x"00");
+  signal la_ix : std_logic := '0';                      -- the zero-page operand is +X
+  signal la_iy : std_logic := '0';                      -- ... +Y
+  signal la_zaddr : unsigned(7 downto 0);               -- the zero-page address
+  signal la_zdata : unsigned(7 downto 0);               -- the cache's byte there
+  signal la_zusable : std_logic;                        -- the zero-page cache may be read or filled now
+  signal la_zok : std_logic;                            -- ... and holds that byte
 
   -- (stage 20) what the lookahead runs: 1 immediate, 2 8-bit branch, 3 16-bit branch (not BSR),
-  -- 4 JMP $nnnn; 0 anything else (the 4510's opcodes, emu6502 = '0')
+  -- 4 JMP $nnnn, (stage 21) 5 zero-page load, 6 zero-page store ($nn, $nn,X, $nn,Y); 0 anything
+  -- else (the 4510's opcodes, emu6502 = '0')
   function la_class(op : unsigned(7 downto 0)) return unsigned is
   begin
     case op is
@@ -1332,6 +1343,8 @@ architecture Behavioural of gs4510 is
       when x"10" | x"30" | x"50" | x"70" | x"80" | x"90" | x"B0" | x"D0" | x"F0" => return "010";
       when x"13" | x"33" | x"53" | x"73" | x"83" | x"93" | x"B3" | x"D3" | x"F3" => return "011";
       when x"4C" => return "100";
+      when x"05" | x"24" | x"25" | x"45" | x"65" | x"A4" | x"A5" | x"A6" | x"C4" | x"C5" | x"D4" | x"E4" | x"E5" | x"15" | x"34" | x"35" | x"55" | x"75" | x"B4" | x"B5" | x"D5" | x"F5" | x"B6" => return "101";
+      when x"64" | x"84" | x"85" | x"86" | x"74" | x"94" | x"95" | x"96" => return "110";
       when others => return "000";
     end case;
   end function la_class;
@@ -1845,12 +1858,15 @@ begin
   lac_es <= lac_rams(zpc_sa mod 2048);
   la_cls_c <= la_class(lac_e0(7 downto 0));
   la_hit <= '1' when fastcpu_on = '1' and emu6502 = '0' and la_cls_c /= "000"
+            and la_nohook = '0' and value32_enabled = '0' and next_is_axyz32_instruction = '0'
+            and flat32_address = '0' and flat32_address_prime = '0'
             and reg_pc(15 downto 12) /= x"D"
             and la_hok_comb = '1' and la_hp_comb(2 downto 0) = reg_pc(10 downto 8)
             and lac_e0(17) = '1' and lac_e0(16 downto 8) = la_hp_comb(11 downto 3)
             and lac_e1(17) = '1' and lac_e1(16 downto 8) = la_hp_comb(11 downto 3)
             and ((la_cls_c(2 downto 1) = "01" and la_cls_c(0) = '0' and reg_pc(7 downto 0) /= x"FF")
                  or (la_cls_c = "001" and reg_pc(7 downto 0) /= x"FF")
+                 or ((la_cls_c = "101" or la_cls_c = "110") and reg_pc(7 downto 0) /= x"FF")
                  or ((la_cls_c = "011" or la_cls_c = "100") and reg_pc(7 downto 1) /= "1111111"
                      and lac_e2(17) = '1' and lac_e2(16 downto 8) = la_hp_comb(11 downto 3)))
             and not (zpc_sw = '1' and to_unsigned(zpc_sa / 256, 12) = la_hp_comb
@@ -1868,6 +1884,18 @@ begin
                        or next_is_axyz32_instruction = '1'
                        or (la_cls = "100" and flat32_address = '1' and flat32_enabled = '1')
               else '0';
+  -- (stage 21) the zero-page operand: its address, and the zero-page cache's byte there
+  la_zaddr <= la_b1 + reg_x when la_ix = '1' else
+              la_b1 + reg_y when la_iy = '1' else
+              la_b1;
+  la_zdata <= zpc_ram5(to_integer(la_zaddr));
+  la_zusable <= '1' when zpc_ok_comb = '1' and zpc_page_comb = zpc_page
+                         and not (cache_flushing = '1' and cache_flush_counter = 0)
+                         and not (reg_b = x"00" and la_zaddr(7 downto 1) = "0000000")
+                else '0';
+  la_zok <= '1' when la_zusable = '1' and zpc_valid(to_integer(la_zaddr)) = '1'
+                     and not (zpc_sw = '1' and zpc_sa / 256 = zpc_page and zpc_sa mod 256 = to_integer(la_zaddr))
+            else '0';
   -- an instruction byte read from chip RAM last cycle: (shadow_address, read_data) is what that
   -- address held, so a fill is never wrong, only perhaps wasted
   lac_fill <= '1' when fastcpu_on = '1' and mem_reading = '1' and read_source = Shadow
@@ -1877,7 +1905,11 @@ begin
                                                 or reg_addressingmode = M_nnnnY or reg_addressingmode = M_rrrr
                                                 or reg_addressingmode = M_Innnn or reg_addressingmode = M_InnnnX
                                                 or reg_addressingmode = M_nnrr or reg_addressingmode = M_immnnnn))
-                        or (state = MicrocodeInterpret and reg_addressingmode = M_immnn))
+                        or (state = MicrocodeInterpret and reg_addressingmode = M_immnn)
+                        or (state = MicrocodeInterpret and reg_microcode.mcWriteMem = '1')
+                        or (state = MicrocodeInterpret and (reg_instruction = I_PHA or reg_instruction = I_PHP
+                                                            or reg_instruction = I_PHX or reg_instruction = I_PHY
+                                                            or reg_instruction = I_PHZ)))
               else '0';
   -- (stage 18) the next opcode was read before the writes (Cycle2 / Cycle3 for STQ, Execute32
   -- for a read-modify-write), and none of the four writes can change what that read saw or
@@ -1996,6 +2028,7 @@ begin
         zpc_valid <= (others => '0');
       elsif zpc_sw = '1' and (zpc_sa / 256) = zpc_page then
         zpc_ram(wa) <= zpc_sd;
+        zpc_ram5(wa) <= zpc_sd;
         zpc_ram2(wa) <= zpc_sd;
         zpc_ram3(wa) <= zpc_sd;
         zpc_ram4(wa) <= zpc_sd;
@@ -2004,6 +2037,7 @@ begin
         end if;
       elsif zpc_fill_toggle /= zpc_fill_last then
         zpc_ram(to_integer(zpc_fill_addr)) <= zpc_fill_data;
+        zpc_ram5(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram2(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram3(to_integer(zpc_fill_addr)) <= zpc_fill_data;
         zpc_ram4(to_integer(zpc_fill_addr)) <= zpc_fill_data;
@@ -2430,6 +2464,7 @@ begin
       wait_states_non_zero <= '0';
       mem_reading <= '0';
       la <= '0';
+      la_nohook <= '0';
 
     end procedure reset_cpu_state;
 
@@ -5849,6 +5884,7 @@ begin
 
           pop_a <= '0'; pop_x <= '0'; pop_y <= '0'; pop_z <= '0';
           la <= '0';
+          la_nohook <= '0';
           pop_p <= '0';
 
           proceeds_per_frame <= proceeds_per_frame + 1;
@@ -7304,6 +7340,7 @@ begin
                 pc_inc := '0';
                 reg_pc <= la_pc;
                 state <= InstructionFetch;
+                la_nohook <= '1';
               elsif (hypervisor_mode='0') and (no_interrupt = '0')
                 and ((irq_pending='1' and flag_i='0') or nmi_pending='1')
                 and (monitor_irq_inhibit = '0') then
@@ -7383,6 +7420,55 @@ begin
                       end if;
                       state <= normal_fetch_state;
                     end if;
+                  when "101" =>
+                    -- (stage 21) a zero-page load: from the cache now, as Cycle2's loads do (ADC and
+                    -- SBC as MicrocodeInterpret, decimal mode too); or its read next (LoadTarget,
+                    -- then MicrocodeInterpret fills the cache), PC already at the next opcode
+                    is_load <= '1';
+                    if la_zok = '1' then
+                      case la_op is
+                        when x"A5" | x"B5" => reg_a <= la_zdata; set_nz(la_zdata);
+                        when x"A6" | x"B6" => reg_x <= la_zdata; set_nz(la_zdata);
+                        when x"A4" | x"B4" => reg_y <= la_zdata; set_nz(la_zdata);
+                        when x"25" | x"35" => reg_a <= with_nz(reg_a and la_zdata);
+                        when x"05" | x"15" => reg_a <= with_nz(reg_a or la_zdata);
+                        when x"45" | x"55" => reg_a <= with_nz(reg_a xor la_zdata);
+                        when x"C5" | x"D5" => alu_op_cmp(reg_a, la_zdata);
+                        when x"E4" => alu_op_cmp(reg_x, la_zdata);
+                        when x"C4" => alu_op_cmp(reg_y, la_zdata);
+                        when x"D4" => alu_op_cmp(reg_z, la_zdata);
+                        when x"65" | x"75" =>
+                          add_result := alu_op_add(reg_a, la_zdata);
+                          reg_a <= add_result(7 downto 0);
+                          flag_c <= add_result(8);  flag_z <= add_result(9);
+                          flag_v <= add_result(10); flag_n <= add_result(11);
+                        when x"E5" | x"F5" =>
+                          add_result := alu_op_sub(reg_a, la_zdata);
+                          reg_a <= add_result(7 downto 0);
+                          flag_c <= add_result(8);  flag_z <= add_result(9);
+                          flag_v <= add_result(10); flag_n <= add_result(11);
+                        when others =>      -- BIT $nn, $nn,X
+                          set_nz(reg_a and la_zdata);
+                          flag_n <= la_zdata(7);
+                          flag_v <= la_zdata(6);
+                      end case;
+                    else
+                      la_done := '0';
+                      pc_inc := '0';
+                      reg_addr <= reg_b & la_zaddr;
+                      if la_zusable = '1' then
+                        zpc_fill <= '1';
+                        zpc_addr <= la_zaddr;
+                      end if;
+                      state <= LoadTarget;
+                    end if;
+                  when "110" =>
+                    -- (stage 21) a zero-page store: MicrocodeInterpret writes it next, and decodes the
+                    -- opcode read now (a write cycle leaves memory_read_value as it is)
+                    la_done := '0';
+                    pc_inc := '0';
+                    reg_addr <= reg_b & la_zaddr;
+                    state <= MicrocodeInterpret;
                   when others =>
                     -- JMP $nnnn: PC is the target, whose opcode is being read
                     null;
@@ -9647,7 +9733,10 @@ begin
                     and reg_microcode.mcDecPC = '0' and reg_microcode.mcBRK = '0'
                     and reg_microcode.mcJump = '0' and reg_microcode.mcPop = '0'
                     and reg_microcode.mcDelayedWrite = '0' and reg_microcode.mcWordOp = '0'
-                    and reg_microcode.mcWriteMem = '0' and reg_microcode.mcMap = '0'
+                    and (reg_microcode.mcWriteMem = '0'
+                         or (reg_addr(15 downto 12) /= x"D" and reg_addr(15 downto 1) /= "000000000000000"
+                             and absolute32_addressing_enabled = '0'))
+                    and reg_microcode.mcMap = '0'
                     and zpc_rmwhit = '0' and spc_pushfast = '0'
                     and reg_instruction /= I_PHA and reg_instruction /= I_PHP and reg_instruction /= I_PHX
                     and reg_instruction /= I_PHY and reg_instruction /= I_PHZ then
@@ -10041,6 +10130,17 @@ begin
           la_b2 <= lac_e2(7 downto 0);
           la_cls <= la_cls_c;
           la_page <= la_hp_comb;
+          if lac_e0(7 downto 0) = x"B6" or lac_e0(7 downto 0) = x"96" then
+            la_ix <= '0';
+            la_iy <= '1';
+          else
+            -- the zero-page ,X opcodes (CPZ $nn, $D4, has bit 4 set too: a list, not that bit)
+            case lac_e0(7 downto 0) is
+              when x"15" | x"34" | x"35" | x"55" | x"75" | x"B4" | x"B5" | x"D5" | x"F5" | x"74" | x"94" | x"95" => la_ix <= '1';
+              when others => la_ix <= '0';
+            end case;
+            la_iy <= '0';
+          end if;
         end if;
         if dec_sp = '1' then
           reg_sp <= reg_sp - 1;
