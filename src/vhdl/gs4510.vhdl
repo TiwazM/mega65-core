@@ -1323,6 +1323,7 @@ architecture Behavioural of gs4510 is
   signal la_cls : unsigned(2 downto 0) := "000";
   signal la_page : unsigned(11 downto 0) := x"000";     -- la_hp_comb at the hook
   signal la_nohook : std_logic := '0';                  -- (stage 21) an abort: the next fetch the old way
+  signal la_st1 : std_logic := '0';                     -- (stage 24) the hook was a plain store's
   -- stage 22: absolute, pointers, JSR
   signal la_sub_c : unsigned(2 downto 0);               -- la_sub of the byte at PC
   signal la_3b : std_logic;                             -- class 7 with three bytes (absolute, JSR)
@@ -1971,7 +1972,9 @@ begin
   -- the hook's cycle (zpc_sw now) reached these bytes, or the page's mapping changed since; and a
   -- Q prefix or a far JMP is the old path's business
   la_abort <= '1' when (zpc_sw = '1' and to_unsigned(zpc_sa / 256, 12) = la_page
-                        and (to_unsigned(zpc_sa mod 256, 8) - la_pc(7 downto 0)) < to_unsigned(3, 8))
+                        and (to_unsigned(zpc_sa mod 256, 8) - la_pc(7 downto 0)) < to_unsigned(3, 8)
+                        -- (stage 24) not a plain store's write onto the opcode's byte: the old opcode runs
+                        and not (la_st1 = '1' and to_unsigned(zpc_sa mod 256, 8) = la_pc(7 downto 0)))
                        or la_dok_comb = '0' or la_dp_comb /= la_page
                        or (next_is_axyz32_instruction = '1' and la_qcap = '0')
                        or (la_cls = "100" and flat32_address = '1' and flat32_enabled = '1')
@@ -4572,6 +4575,8 @@ begin
     variable la_go : std_logic := '0';     -- (stage 20) InstructionDecode next, the opcode read at PC now
     variable la_done : std_logic := '0';   -- (stage 20) the lookahead's instruction ends in InstructionDecode
     variable la_eom : std_logic := '0';    -- (stage 22) InstructionDecode runs EOM: ($nn),Z next is [$nn],Z
+    variable la_hooked : std_logic := '0'; -- (stage 24) the lookahead hooked in this cycle
+    variable la_st : std_logic := '0';     -- (stage 24) this cycle's hook is a plain store's (it writes now)
     variable zpc_held : unsigned(7 downto 0) := x"00";   -- (fastcpu) the opcode read in Cycle2
     variable zpc_add9 : unsigned(8 downto 0) := (others => '0');   -- (fastcpu) binary ADC/SBC in Cycle2
     variable p32_lo : unsigned(16 downto 0) := (others => '0');     -- (stage 16) [$nn],Z: bytes 0-1 + Z
@@ -5748,6 +5753,8 @@ begin
       pc_inc := '0'; pc_dec := '0'; dec_sp := '0';
       la_go := '0';
       la_eom := '0';
+      la_hooked := '0';
+      la_st := '0';
       stack_pop := '0'; stack_push := '0';
 
       memory_access_read := '0';
@@ -9934,6 +9941,7 @@ begin
                     and reg_instruction /= I_PHA and reg_instruction /= I_PHP and reg_instruction /= I_PHX
                     and reg_instruction /= I_PHY and reg_instruction /= I_PHZ then
                     la_go := '1';
+                    la_st := reg_microcode.mcWriteMem;   -- (stage 24)
                   end if;
                 else
                                         -- (this gets overriden below for RMW and other instruction types)
@@ -10332,6 +10340,8 @@ begin
             & ", PC to $" & to_hstring(la_next);
           reg_pc <= la_next;
           la <= '1';
+          la_hooked := '1';
+          la_st1 <= la_st;
           la_pc <= reg_pc;
           la_op <= lac_e0(7 downto 0);
           la_b1 <= lac_e1(7 downto 0);
@@ -10406,6 +10416,12 @@ begin
 
           if (memory_access_address = x"FFD3601" or memory_access_address = x"FFD2601") and vdc_reg_num = x"1E" and hypervisor_mode='0' and (vdc_enabled='1') then
             state <= VDCRead;
+            -- (stage 24) not with a hook made in this cycle: PC as without it (the hook needs
+            -- pc_inc), and the lookahead's instruction dropped
+            if la_hooked = '1' then
+              reg_pc <= reg_pc + 1;
+              la <= '0';
+            end if;
           end if;
 
           if memory_access_address = x"FFD0E00"
@@ -10582,6 +10598,12 @@ begin
             if hypervisor_mode = '0' then
               report "HYPERTRAP: Hypervisor trap triggered by write to $D640-$D67F";
               state <= TrapToHypervisor;
+              -- (stage 24) not with a hook made in this cycle: PC as without it (the hook needs
+              -- pc_inc), and the lookahead's instruction dropped
+              if la_hooked = '1' then
+                reg_pc <= reg_pc + 1;
+                la <= '0';
+              end if;
             end if;
             if hypervisor_mode = '1'
               and memory_access_address(5 downto 0) = "111111" then
